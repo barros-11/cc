@@ -82,9 +82,6 @@ package common
 
 // Work items
 //
-// TODO(common): LoadConfig line handling: strip "#" comments, split on the first "=", trim, collect repeated keys in file order
-// TODO(common): LoadConfig values: first term + name=value options for publish/subscribe/at; seconds and rate with strconv.ParseFloat (accepts 2 and 2.5)
-// TODO(common): test LoadConfig with the three example configs from the assignment (Figura 4)
 // TODO(common): write OpenLog, Write, Close
 // TODO(common): write Match and EffectiveQoS; table test: full topic, station/*, region/*, non-matching region, overlapping filters with mixed qos, flow qos 1 capping a qos 2 filter
 //
