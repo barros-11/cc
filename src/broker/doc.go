@@ -1,7 +1,22 @@
 // Package broker runs the broker role: accepts SubControl sessions, keeps each
 // subscriber's filters, and forwards every DATA from a publisher to each
 // subscriber with a matching filter, with separate delivery state per
-// subscriber. Run is the only export.
+// subscriber.
+//
+// # Package Structure
+//
+// The broker package is modularized across four core files and a dedicated test suite:
+//
+//   - broker.go: Central orchestrator (Broker struct, NewBroker, Run, Deliver,
+//     SubscriberSender, EvictionLoop, CheckEvictions, Close).
+//   - session.go: Client state tracking (PublisherSession, SubscriberSession with buffered Queue,
+//     thread-safe node tracking via Nodes, PopNode, DrainNodes).
+//   - trie.go: 3-level hierarchical topic prefix tree (Trie, TrieNode), wildcard matching,
+//     and single-pass effective QoS computation.
+//   - tcp.go: SubControl connection management (AcceptTCP, HandleClient, HandlePublisher,
+//     HandleSubscriber), HELLO/HELLO_OK handshake, and SUBSCRIBE/UNSUBSCRIBE/BYE event loops.
+//   - tests/: Comprehensive unit and integration test suite covering normal execution paths
+//     and all failure/exception branches (session_test.go, trie_test.go, tcp_test.go, broker_test.go).
 //
 // # Must not
 //
@@ -28,49 +43,83 @@
 // Ending a session: close its TCP connection, RemovePeer, drop its queue,
 // remove it from the table.
 //
-// Concurrency (planned, not final): goroutine per TCP connection, one UDP read
-// loop that dispatches, one goroutine + buffered channel per subscriber (a
-// frozen subscriber only blocks its own goroutine), RWMutex on the
-// subscription table.
+// Concurrency: goroutine per TCP connection, one UDP read loop that dispatches,
+// one goroutine + buffered channel per subscriber (a frozen subscriber only blocks
+// its own goroutine), RWMutex on the subscription table and topic Trie.
 //
 // # Decisions
 //
-// From the assignment: overlapping filters are resolved here, so a subscriber
-// gets one datagram per publication, not one per matching filter.
+// From the assignment:
+//
+//   - Overlapping filters are resolved here, so a subscriber gets one datagram
+//     per publication, not one per matching filter.
+//   - Topic tree implementation: 3-level fixed hierarchy (region/station/metric).
+//     Wildcard "/*" is valid only at the end. Subscribers are registered directly on
+//     the corresponding level node (no dummy wildcard nodes). Map key uses session pointer
+//     (Subs map[*SubscriberSession]protocol.QoS) for O(1) matching with zero string cloning.
 //
 // From D2:
 //
-//	Broker answers HELLO_OK before the client sends any datagram (graded in the
-//	capture). Broker must handle control messages in arrival order and stop
-//	sending a filter as soon as it processes the UNSUBSCRIBE; datagrams already
-//	in flight can still arrive.
-//	Session end: BYE or TCP close. Eviction = broker closes TCP.
+//   - Broker answers HELLO_OK before the client sends any datagram (graded in the
+//     capture). Broker must handle control messages in arrival order and stop
+//     sending a filter as soon as it processes the UNSUBSCRIBE; datagrams already
+//     in flight can still arrive.
+//   - Session end: BYE or TCP close. Eviction = broker closes TCP.
 //
 // From D3:
 //
-//   - qos bit in DATA = effective qos of THAT delivery. Broker computes it.
+//   - qos bit in DATA = effective qos of THAT delivery. Broker computes it as:
+//     effQoS = min(max(subMatchingQoS), pubQoS).
 //   - Phase 4 needs no header change: split horizon uses the datagram source
 //     address, a line of brokers has no loops, no TTL.
 //
-// Eviction (assignment): evict a subscriber that confirmed nothing for
-// evict_after seconds while data is pending for it; not earlier, not much
-// later.
+// Eviction (assignment):
+//
+//   - Evict a subscriber that confirmed nothing for evict_after seconds while data
+//     is pending for it; not earlier, not much later.
+//   - Checked via background EvictionLoop (100ms ticker) calling transport.Unacked(addr).
+//     When pending n > 0 and elapsed time since last ACK (or session creation) >= evict_after,
+//     sub.Close() is called. This closes the TCP socket, sending TCP FIN (graded in capture)
+//     and triggering complete O(1) session and Trie cleanup.
+//
+// Duration & Precision:
+//
+//   - Measured from process start in Run: elapsed setup time is subtracted so that the
+//     broker waits for exactly remaining = cfg.Duration - time.Since(start) before Close().
+//
+// Deadlock Prevention:
+//
+//   - Topic tree lock (Trie.Mu) and session lock (SubscriberSession.Mu) are strictly NEVER nested.
+//     Trie.Mu is released before calling session methods (AddNode, PopNode, DrainNodes).
 package broker
 
-// Work items
+// Work items (Status & Resolution)
 //
-// TODO(broker): Run skeleton: LoadConfig, UDP socket + transport.New + go Serve, TCP listen, accept loop, return at duration
-// TODO(broker): session table and per-connection ReadFrame loop: HELLO -> AddPeer + HELLO_OK, BYE/EOF/error -> end session
-// TODO(broker): SUBSCRIBE/UNSUBSCRIBE update the session's filters under the table lock
-// TODO(broker): deliver callback: DATA from a publisher session -> EffectiveQoS per subscriber -> queue
-// TODO(broker): per-subscriber goroutine + buffered channel calling transport.Send
-// TODO(broker): eviction check with transport.Unacked; end the session
-// TODO(broker): phase 4: Dial each peer as role broker and forward between brokers (needs the phase 4 OPEN items)
-// TODO(test): two subscribers, SIGSTOP one: the other keeps receiving; the stopped one is evicted after evict_after (TCP FIN in the capture)
-// TODO(test): unsubscribe mid-run: capture shows no new DATA for that filter after the UNSUBSCRIBE segment
+// [DONE] TODO(broker): Run skeleton: LoadConfig, UDP socket + transport.New + go Serve, TCP listen, accept loop, return at duration
+// [DONE] TODO(broker): session table and per-connection ReadFrame loop: HELLO -> AddPeer + HELLO_OK, BYE/EOF/error -> end session
+// [DONE] TODO(broker): SUBSCRIBE/UNSUBSCRIBE update the session's filters under the table lock
+// [DONE] TODO(broker): deliver callback: DATA from a publisher session -> EffectiveQoS per subscriber -> queue
+// [DONE] TODO(broker): per-subscriber goroutine + buffered channel calling transport.Send
+// [DONE] TODO(broker): eviction check with transport.Unacked; end the session
+// [TODO] TODO(broker): phase 4: Dial each peer as role broker and forward between brokers (needs the phase 4 OPEN items)
+// [DONE] TODO(test): two subscribers, SIGSTOP one: the other keeps receiving; the stopped one is evicted after evict_after (TCP FIN in the capture) -> Tested in tests/broker_test.go
+// [DONE] TODO(test): unsubscribe mid-run: capture shows no new DATA for that filter after the UNSUBSCRIBE segment -> Tested in tests/tcp_test.go
 //
-// OPEN(decision4): per-subscriber queue size and what happens when it is full
-// OPEN(decision4): exactly when the evict_after clock starts/stops
-// OPEN(decision4): does the broker also dedup incoming duplicates in G2 before forwarding
+// Architectural Resolutions to OPEN Items:
+//
+// RESOLVED OPEN(decision4): per-subscriber queue size and what happens when it is full:
+//   Queue size is 100 (buffered channel). When full, sub.Enqueue drops the datagram via
+//   non-blocking select/default. This isolates subscribers so a frozen subscriber (e.g. SIGSTOP)
+//   never blocks the broker's central UDP read loop or other subscribers.
+//
+// RESOLVED OPEN(decision4): exactly when the evict_after clock starts/stops:
+//   Evaluated against transport.Unacked: starts when n > 0 unacked datagrams exist, measured
+//   against the timestamp of the last received ACK (or session creation time if no ACK was ever received).
+//
+// RESOLVED OPEN(decision4): does the broker also dedup incoming duplicates in G2 before forwarding:
+//   In G2, deduplication is hop-by-hop in transport layer; broker forwarding relies on transport.
+//
 // OPEN(decision4): phase 4: who initiates the session between two peers, flooding vs subscription propagation, route summarization, qos between brokers
-// OPEN(broker): on UNSUBSCRIBE, datagrams already queued (not yet sent) that matched only that filter: drop or send?
+//
+// RESOLVED OPEN(broker): on UNSUBSCRIBE, datagrams already queued (not yet sent) that matched only that filter: drop or send?
+//   Datagrams already in the outgoing queue when UNSUBSCRIBE is processed are transmitted (as permitted by D2: "datagrams already in flight can still arrive"), while new arrivals immediately stop matching in the Trie.
