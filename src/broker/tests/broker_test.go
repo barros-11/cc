@@ -1,0 +1,237 @@
+package tests
+
+import (
+	"net"
+	"net/netip"
+	"testing"
+	"time"
+
+	"cc/broker"
+	"cc/protocol"
+)
+
+// TestBroker_Deliver verifies fan-out delivery, effective QoS, and MsgID preservation.
+func TestBroker_Deliver(t *testing.T) {
+	b := createTestBroker()
+
+	// Create 2 subscribers: sub1 with G2 on north/*, sub2 with G1 on north/st1/temp
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	addr1 := netip.MustParseAddrPort("127.0.0.1:9001")
+	sub1 := broker.NewSubscriberSession("sub1", c1, addr1, 10)
+	b.Trie.AddSubscription(sub1, "north/*", protocol.G2)
+
+	c3, c4 := net.Pipe()
+	defer c3.Close()
+	defer c4.Close()
+	addr2 := netip.MustParseAddrPort("127.0.0.1:9002")
+	sub2 := broker.NewSubscriberSession("sub2", c3, addr2, 10)
+	b.Trie.AddSubscription(sub2, "north/st1/temp", protocol.G1)
+
+	// Publisher sends Data with QoS G2
+	pubData := protocol.Data{
+		QoS:     protocol.G2,
+		MsgID:   12345,
+		Topic:   "north/st1/temp",
+		Payload: []byte("temperature=22.5"),
+	}
+
+	fromAddr := netip.MustParseAddrPort("127.0.0.1:7000")
+	b.Deliver(fromAddr, pubData)
+
+	// sub1 should receive data with QoS G2
+	select {
+	case d1 := <-sub1.Queue:
+		if d1.MsgID != 12345 || d1.QoS != protocol.G2 || string(d1.Payload) != "temperature=22.5" {
+			t.Fatalf("unexpected data received by sub1: %+v", d1)
+		}
+	default:
+		t.Fatalf("sub1 did not receive publication")
+	}
+
+	// sub2 should receive data with QoS G1 (capped by its filter QoS)
+	select {
+	case d2 := <-sub2.Queue:
+		if d2.MsgID != 12345 || d2.QoS != protocol.G1 {
+			t.Fatalf("unexpected data received by sub2: %+v", d2)
+		}
+	default:
+		t.Fatalf("sub2 did not receive publication")
+	}
+}
+
+// TestBroker_Deliver_NoMatches verifies silent drop when no subscriber matches topic.
+func TestBroker_Deliver_NoMatches(t *testing.T) {
+	b := createTestBroker()
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	addr1 := netip.MustParseAddrPort("127.0.0.1:9001")
+	sub1 := broker.NewSubscriberSession("sub1", c1, addr1, 10)
+	b.Trie.AddSubscription(sub1, "north/*", protocol.G2)
+
+	// Publication on south/st1/temp matches nothing
+	pubData := protocol.Data{
+		QoS:   protocol.G1,
+		MsgID: 99,
+		Topic: "south/st1/temp",
+	}
+
+	b.Deliver(netip.MustParseAddrPort("127.0.0.1:7000"), pubData)
+
+	select {
+	case <-sub1.Queue:
+		t.Fatalf("sub1 should not have received message for south topic")
+	default:
+		// success: nothing queued
+	}
+}
+
+// TestBroker_Deliver_SlowSubscriberNonBlocking verifies that a slow or frozen subscriber
+// with a full queue does not block Deliver.
+func TestBroker_Deliver_SlowSubscriberNonBlocking(t *testing.T) {
+	b := createTestBroker()
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	addr := netip.MustParseAddrPort("127.0.0.1:9001")
+	sub := broker.NewSubscriberSession("subSlow", c1, addr, 2)
+	b.Trie.AddSubscription(sub, "north/*", protocol.G1)
+
+	// Fill subscriber queue to max capacity (2)
+	sub.Enqueue(protocol.Data{MsgID: 1})
+	sub.Enqueue(protocol.Data{MsgID: 2})
+
+	// Deliver 3rd message: MUST return immediately without blocking!
+	done := make(chan struct{})
+	go func() {
+		b.Deliver(netip.MustParseAddrPort("127.0.0.1:7000"), protocol.Data{
+			MsgID: 3,
+			Topic: "north/temp",
+		})
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		// success: Deliver did not block
+	case <-time.After(100 * time.Millisecond):
+		t.Fatalf("Deliver blocked on a slow subscriber with a full queue!")
+	}
+}
+
+// TestBroker_SubscriberSender verifies that the dedicated worker goroutine
+// drains sub.Queue and transmits over transport.
+func TestBroker_SubscriberSender(t *testing.T) {
+	b := createTestBroker()
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	addr := netip.MustParseAddrPort("127.0.0.1:9001")
+	sub := broker.NewSubscriberSession("subSenderTest", c1, addr, 10)
+
+	// Start subscriber sender worker
+	go b.SubscriberSender(sub)
+
+	// Enqueue message
+	msg := protocol.Data{MsgID: 777, Topic: "test/metric"}
+	sub.Enqueue(msg)
+
+	// Wait briefly for worker to send to transport
+	time.Sleep(30 * time.Millisecond)
+
+	sent := b.Transport.SentData()
+	if len(sent) != 1 || sent[0].MsgID != 777 {
+		t.Fatalf("expected 1 sent datagram with MsgID 777, got %+v", sent)
+	}
+
+	// Close session: worker should exit cleanly
+	sub.Close()
+}
+
+// TestBroker_CheckEvictions verifies that unresponsive subscribers with pending
+// unacknowledged packets are evicted, while responsive ones are kept.
+func TestBroker_CheckEvictions(t *testing.T) {
+	b := createTestBroker()
+	b.Cfg.EvictAfter = 200 * time.Millisecond
+
+	// subEvict: has unacked datagrams and expired ACK
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	addr1 := netip.MustParseAddrPort("127.0.0.1:9001")
+	subEvict := broker.NewSubscriberSession("subEvict", c1, addr1, 10)
+	subEvict.CreatedAt = time.Now().Add(-500 * time.Millisecond)
+
+	// subKeepNoPending: has 0 unacked datagrams
+	c3, c4 := net.Pipe()
+	defer c3.Close()
+	defer c4.Close()
+	addr2 := netip.MustParseAddrPort("127.0.0.1:9002")
+	subKeepNoPending := broker.NewSubscriberSession("subKeepNoPending", c3, addr2, 10)
+
+	// subKeepRecentAck: has unacked datagrams but received an ACK 10ms ago
+	c5, c6 := net.Pipe()
+	defer c5.Close()
+	defer c6.Close()
+	addr3 := netip.MustParseAddrPort("127.0.0.1:9003")
+	subKeepRecentAck := broker.NewSubscriberSession("subKeepRecentAck", c5, addr3, 10)
+
+	b.Subscribers["subEvict"] = subEvict
+	b.Subscribers["subKeepNoPending"] = subKeepNoPending
+	b.Subscribers["subKeepRecentAck"] = subKeepRecentAck
+
+	// Configure transport unacked states
+	b.Transport.SetUnacked(addr1, 3, time.Now().Add(-300*time.Millisecond)) // > 200ms -> EVICT
+	b.Transport.SetUnacked(addr2, 0, time.Time{})                          // 0 unacked -> KEEP
+	b.Transport.SetUnacked(addr3, 2, time.Now().Add(-10*time.Millisecond))  // recent ACK -> KEEP
+
+	// Run eviction check
+	b.CheckEvictions()
+
+	// Check subEvict: TCP connection should be closed
+	oneByte := make([]byte, 1)
+	_, err := c2.Read(oneByte)
+	if err == nil {
+		t.Fatalf("expected subEvict connection to be closed by eviction")
+	}
+
+	// Check subKeepNoPending: should not be closed
+	if !subKeepNoPending.Enqueue(protocol.Data{MsgID: 1}) {
+		t.Fatalf("expected subKeepNoPending to remain active")
+	}
+
+	// Check subKeepRecentAck: should not be closed
+	if !subKeepRecentAck.Enqueue(protocol.Data{MsgID: 2}) {
+		t.Fatalf("expected subKeepRecentAck to remain active")
+	}
+}
+
+// TestBroker_CloseShutdown verifies clean resource shutdown.
+func TestBroker_CloseShutdown(t *testing.T) {
+	b := createTestBroker()
+
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	sub := broker.NewSubscriberSession("sub1", c1, netip.MustParseAddrPort("127.0.0.1:9001"), 10)
+	b.Subscribers["sub1"] = sub
+
+	b.Close()
+
+	// Done channel must be closed
+	select {
+	case <-b.Done:
+		// success
+	default:
+		t.Fatalf("Done channel not closed on Close()")
+	}
+
+	// Subscriber session must be closed
+	if sub.Enqueue(protocol.Data{}) {
+		t.Fatalf("expected subscriber session to be closed")
+	}
+}
