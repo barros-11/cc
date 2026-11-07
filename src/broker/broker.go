@@ -146,16 +146,26 @@ func (b *Broker) Deliver(from netip.AddrPort, d protocol.Data) {
 		dCopy := d
 		dCopy.QoS = effQoS
 
-		// Non-blocking enqueue: slow or frozen subscribers will drop datagrams
-		// instead of blocking the central UDP read loop
+		// Non-blocking enqueue: a slow or frozen subscriber must not stall the
+		// central UDP read loop
 		sub.Enqueue(dCopy)
 	}
 }
 
-// SubscriberSender runs in a dedicated goroutine per subscriber session.
-// It drains the subscriber's queue and sends datagrams through the transport layer.
+// SubscriberSender runs in a dedicated goroutine per subscriber session and sends
+// its queued publications until the session closes.
 func (b *Broker) SubscriberSender(sub *SubscriberSession) {
-	for d := range sub.Queue {
+	for {
+		d, ok := sub.Dequeue()
+		if !ok {
+			return
+		}
+
+		// The filter may have been cancelled while this publication was queued
+		if _, subscribed := b.Trie.Match(d.Topic, d.QoS)[sub]; !subscribed {
+			continue
+		}
+
 		if err := b.Transport.Send(sub.DataAddr, d); err != nil {
 			return // session closed or transport shutdown
 		}

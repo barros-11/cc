@@ -19,14 +19,14 @@ func TestBroker_Deliver(t *testing.T) {
 	defer c1.Close()
 	defer c2.Close()
 	addr1 := netip.MustParseAddrPort("127.0.0.1:9001")
-	sub1 := broker.NewSubscriberSession("sub1", c1, addr1, 10)
+	sub1 := broker.NewSubscriberSession("sub1", c1, addr1)
 	b.Trie.AddSubscription(sub1, "north/*", protocol.G2)
 
 	c3, c4 := net.Pipe()
 	defer c3.Close()
 	defer c4.Close()
 	addr2 := netip.MustParseAddrPort("127.0.0.1:9002")
-	sub2 := broker.NewSubscriberSession("sub2", c3, addr2, 10)
+	sub2 := broker.NewSubscriberSession("sub2", c3, addr2)
 	b.Trie.AddSubscription(sub2, "north/st1/temp", protocol.G1)
 
 	// Publisher sends Data with QoS G2
@@ -41,23 +41,15 @@ func TestBroker_Deliver(t *testing.T) {
 	b.Deliver(fromAddr, pubData)
 
 	// sub1 should receive data with QoS G2
-	select {
-	case d1 := <-sub1.Queue:
-		if d1.MsgID != 12345 || d1.QoS != protocol.G2 || string(d1.Payload) != "temperature=22.5" {
-			t.Fatalf("unexpected data received by sub1: %+v", d1)
-		}
-	default:
-		t.Fatalf("sub1 did not receive publication")
+	d1 := dequeueWithin(t, sub1)
+	if d1.MsgID != 12345 || d1.QoS != protocol.G2 || string(d1.Payload) != "temperature=22.5" {
+		t.Fatalf("unexpected data received by sub1: %+v", d1)
 	}
 
 	// sub2 should receive data with QoS G1 (capped by its filter QoS)
-	select {
-	case d2 := <-sub2.Queue:
-		if d2.MsgID != 12345 || d2.QoS != protocol.G1 {
-			t.Fatalf("unexpected data received by sub2: %+v", d2)
-		}
-	default:
-		t.Fatalf("sub2 did not receive publication")
+	d2 := dequeueWithin(t, sub2)
+	if d2.MsgID != 12345 || d2.QoS != protocol.G1 {
+		t.Fatalf("unexpected data received by sub2: %+v", d2)
 	}
 }
 
@@ -69,7 +61,7 @@ func TestBroker_Deliver_NoMatches(t *testing.T) {
 	defer c1.Close()
 	defer c2.Close()
 	addr1 := netip.MustParseAddrPort("127.0.0.1:9001")
-	sub1 := broker.NewSubscriberSession("sub1", c1, addr1, 10)
+	sub1 := broker.NewSubscriberSession("sub1", c1, addr1)
 	b.Trie.AddSubscription(sub1, "north/*", protocol.G2)
 
 	// Publication on south/st1/temp matches nothing
@@ -81,16 +73,15 @@ func TestBroker_Deliver_NoMatches(t *testing.T) {
 
 	b.Deliver(netip.MustParseAddrPort("127.0.0.1:7000"), pubData)
 
-	select {
-	case <-sub1.Queue:
-		t.Fatalf("sub1 should not have received message for south topic")
-	default:
-		// success: nothing queued
+	// The next publication out must be this marker, proving nothing was queued before it
+	sub1.Enqueue(protocol.Data{MsgID: 1})
+	if next := dequeueWithin(t, sub1); next.MsgID != 1 {
+		t.Fatalf("sub1 should not have received message for south topic: %+v", next)
 	}
 }
 
 // TestBroker_Deliver_SlowSubscriberNonBlocking verifies that a slow or frozen subscriber
-// with a full queue does not block Deliver.
+// neither blocks Deliver nor loses the publication.
 func TestBroker_Deliver_SlowSubscriberNonBlocking(t *testing.T) {
 	b := createTestBroker()
 
@@ -98,10 +89,10 @@ func TestBroker_Deliver_SlowSubscriberNonBlocking(t *testing.T) {
 	defer c1.Close()
 	defer c2.Close()
 	addr := netip.MustParseAddrPort("127.0.0.1:9001")
-	sub := broker.NewSubscriberSession("subSlow", c1, addr, 2)
+	sub := broker.NewSubscriberSession("subSlow", c1, addr)
 	b.Trie.AddSubscription(sub, "north/*", protocol.G1)
 
-	// Fill subscriber queue to max capacity (2)
+	// No sender is running, so these stay queued as for a frozen subscriber
 	sub.Enqueue(protocol.Data{MsgID: 1})
 	sub.Enqueue(protocol.Data{MsgID: 2})
 
@@ -119,12 +110,18 @@ func TestBroker_Deliver_SlowSubscriberNonBlocking(t *testing.T) {
 	case <-done:
 		// success: Deliver did not block
 	case <-time.After(100 * time.Millisecond):
-		t.Fatalf("Deliver blocked on a slow subscriber with a full queue!")
+		t.Fatalf("Deliver blocked on a slow subscriber!")
+	}
+
+	for _, expected := range []uint32{1, 2, 3} {
+		if next := dequeueWithin(t, sub); next.MsgID != expected {
+			t.Fatalf("expected MsgID %d, got %d", expected, next.MsgID)
+		}
 	}
 }
 
 // TestBroker_SubscriberSender verifies that the dedicated worker goroutine
-// drains sub.Queue and transmits over transport.
+// drains the subscriber's queue and transmits over transport.
 func TestBroker_SubscriberSender(t *testing.T) {
 	b := createTestBroker()
 
@@ -132,7 +129,9 @@ func TestBroker_SubscriberSender(t *testing.T) {
 	defer c1.Close()
 	defer c2.Close()
 	addr := netip.MustParseAddrPort("127.0.0.1:9001")
-	sub := broker.NewSubscriberSession("subSenderTest", c1, addr, 10)
+	sub := broker.NewSubscriberSession("subSenderTest", c1, addr)
+
+	b.Trie.AddSubscription(sub, "test/*", protocol.G1)
 
 	// Start subscriber sender worker
 	go b.SubscriberSender(sub)
@@ -153,6 +152,54 @@ func TestBroker_SubscriberSender(t *testing.T) {
 	sub.Close()
 }
 
+// TestBroker_SubscriberSender_DiscardsQueueOnClose verifies that an evicted
+// subscriber's queue is discarded instead of being sent.
+func TestBroker_SubscriberSender_DiscardsQueueOnClose(t *testing.T) {
+	b := createTestBroker()
+
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	sub := broker.NewSubscriberSession("sub1", c1, netip.MustParseAddrPort("127.0.0.1:9001"))
+	b.Trie.AddSubscription(sub, "north/*", protocol.G1)
+
+	for i := 0; i < 20; i++ {
+		sub.Enqueue(protocol.Data{QoS: protocol.G1, MsgID: uint32(i), Topic: "north/st1/temp"})
+	}
+	sub.Close()
+
+	b.SubscriberSender(sub)
+
+	if sent := b.Transport.SentData(); len(sent) != 0 {
+		t.Fatalf("expected nothing sent after Close, got %d datagrams", len(sent))
+	}
+}
+
+// TestBroker_SubscriberSender_SkipsCancelledFilter verifies that publications
+// queued before an UNSUBSCRIBE are not sent after it.
+func TestBroker_SubscriberSender_SkipsCancelledFilter(t *testing.T) {
+	b := createTestBroker()
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	sub := broker.NewSubscriberSession("sub1", c1, netip.MustParseAddrPort("127.0.0.1:9001"))
+	b.Trie.AddSubscription(sub, "north/*", protocol.G1)
+	b.Trie.AddSubscription(sub, "south/*", protocol.G1)
+
+	sub.Enqueue(protocol.Data{QoS: protocol.G1, MsgID: 1, Topic: "north/st1/temp"})
+	sub.Enqueue(protocol.Data{QoS: protocol.G1, MsgID: 2, Topic: "south/st1/temp"})
+	b.Trie.RemoveSubscription(sub, "north/*")
+
+	go b.SubscriberSender(sub)
+	time.Sleep(30 * time.Millisecond)
+	sub.Close()
+
+	sent := b.Transport.SentData()
+	if len(sent) != 1 || sent[0].MsgID != 2 {
+		t.Fatalf("expected only MsgID 2 to be sent, got %+v", sent)
+	}
+}
+
 // TestBroker_CheckEvictions verifies that unresponsive subscribers with pending
 // unacknowledged packets are evicted, while responsive ones are kept.
 func TestBroker_CheckEvictions(t *testing.T) {
@@ -164,7 +211,7 @@ func TestBroker_CheckEvictions(t *testing.T) {
 	defer c1.Close()
 	defer c2.Close()
 	addr1 := netip.MustParseAddrPort("127.0.0.1:9001")
-	subEvict := broker.NewSubscriberSession("subEvict", c1, addr1, 10)
+	subEvict := broker.NewSubscriberSession("subEvict", c1, addr1)
 	subEvict.CreatedAt = time.Now().Add(-500 * time.Millisecond)
 
 	// subKeepNoPending: has 0 unacked datagrams
@@ -172,14 +219,14 @@ func TestBroker_CheckEvictions(t *testing.T) {
 	defer c3.Close()
 	defer c4.Close()
 	addr2 := netip.MustParseAddrPort("127.0.0.1:9002")
-	subKeepNoPending := broker.NewSubscriberSession("subKeepNoPending", c3, addr2, 10)
+	subKeepNoPending := broker.NewSubscriberSession("subKeepNoPending", c3, addr2)
 
 	// subKeepRecentAck: has unacked datagrams but received an ACK 10ms ago
 	c5, c6 := net.Pipe()
 	defer c5.Close()
 	defer c6.Close()
 	addr3 := netip.MustParseAddrPort("127.0.0.1:9003")
-	subKeepRecentAck := broker.NewSubscriberSession("subKeepRecentAck", c5, addr3, 10)
+	subKeepRecentAck := broker.NewSubscriberSession("subKeepRecentAck", c5, addr3)
 
 	b.Subscribers["subEvict"] = subEvict
 	b.Subscribers["subKeepNoPending"] = subKeepNoPending
@@ -217,7 +264,7 @@ func TestBroker_CloseShutdown(t *testing.T) {
 
 	c1, c2 := net.Pipe()
 	defer c2.Close()
-	sub := broker.NewSubscriberSession("sub1", c1, netip.MustParseAddrPort("127.0.0.1:9001"), 10)
+	sub := broker.NewSubscriberSession("sub1", c1, netip.MustParseAddrPort("127.0.0.1:9001"))
 	b.Subscribers["sub1"] = sub
 
 	b.Close()

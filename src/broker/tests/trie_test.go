@@ -15,7 +15,7 @@ import (
 func createDummySub(id string) (*broker.SubscriberSession, func()) {
 	c1, c2 := net.Pipe()
 	addr := netip.MustParseAddrPort("127.0.0.1:9000")
-	sub := broker.NewSubscriberSession(id, c1, addr, 10)
+	sub := broker.NewSubscriberSession(id, c1, addr)
 	cleanup := func() {
 		c1.Close()
 		c2.Close()

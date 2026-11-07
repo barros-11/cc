@@ -30,6 +30,26 @@ func TestPublisherSession(t *testing.T) {
 	}
 }
 
+// dequeueWithin fails the test if no publication is queued shortly.
+func dequeueWithin(t *testing.T, sub *broker.SubscriberSession) protocol.Data {
+	t.Helper()
+
+	dequeued := make(chan protocol.Data, 1)
+	go func() {
+		if publication, ok := sub.Dequeue(); ok {
+			dequeued <- publication
+		}
+	}()
+
+	select {
+	case publication := <-dequeued:
+		return publication
+	case <-time.After(100 * time.Millisecond):
+		t.Fatalf("timed out waiting for queued message")
+		return protocol.Data{}
+	}
+}
+
 // TestSubscriberSession_EnqueueAndDrain verifies normal queuing and draining.
 func TestSubscriberSession_EnqueueAndDrain(t *testing.T) {
 	c1, c2 := net.Pipe()
@@ -37,7 +57,7 @@ func TestSubscriberSession_EnqueueAndDrain(t *testing.T) {
 	defer c2.Close()
 
 	addr := netip.MustParseAddrPort("127.0.0.1:9001")
-	sub := broker.NewSubscriberSession("sub1", c1, addr, 10)
+	sub := broker.NewSubscriberSession("sub1", c1, addr)
 
 	msg := protocol.Data{
 		QoS:   protocol.G1,
@@ -50,39 +70,71 @@ func TestSubscriberSession_EnqueueAndDrain(t *testing.T) {
 		t.Fatalf("expected Enqueue to succeed")
 	}
 
-	select {
-	case received := <-sub.Queue:
-		if received.MsgID != 42 || received.Topic != "north/station1/temp" {
-			t.Fatalf("unexpected message content: %+v", received)
-		}
-	case <-time.After(100 * time.Millisecond):
-		t.Fatalf("timed out waiting for queued message")
+	received := dequeueWithin(t, sub)
+	if received.MsgID != 42 || received.Topic != "north/station1/temp" {
+		t.Fatalf("unexpected message content: %+v", received)
 	}
 }
 
-// TestSubscriberSession_QueueFullDrop verifies that when the queue fills up,
-// subsequent enqueues drop cleanly without blocking the caller.
-func TestSubscriberSession_QueueFullDrop(t *testing.T) {
+// TestSubscriberSession_EnqueueKeepsEveryPublication verifies that a burst is
+// never dropped and comes back in publication order.
+func TestSubscriberSession_EnqueueKeepsEveryPublication(t *testing.T) {
 	c1, c2 := net.Pipe()
 	defer c1.Close()
 	defer c2.Close()
 
 	addr := netip.MustParseAddrPort("127.0.0.1:9001")
-	queueSize := 5
-	sub := broker.NewSubscriberSession("sub1", c1, addr, queueSize)
+	sub := broker.NewSubscriberSession("sub1", c1, addr)
 
-	// Fill queue to capacity
-	for i := 0; i < queueSize; i++ {
-		ok := sub.Enqueue(protocol.Data{MsgID: uint32(i)})
-		if !ok {
+	const burstSize = 1000
+	for i := 0; i < burstSize; i++ {
+		if !sub.Enqueue(protocol.Data{MsgID: uint32(i)}) {
 			t.Fatalf("expected enqueue %d to succeed", i)
 		}
 	}
 
-	// Queue is now full: next enqueue MUST drop and return false immediately
-	dropped := sub.Enqueue(protocol.Data{MsgID: 999})
-	if dropped {
-		t.Fatalf("expected enqueue on full queue to drop and return false")
+	for i := 0; i < burstSize; i++ {
+		if received := dequeueWithin(t, sub); received.MsgID != uint32(i) {
+			t.Fatalf("expected MsgID %d, got %d", i, received.MsgID)
+		}
+	}
+}
+
+// TestSubscriberSession_CloseDiscardsQueue verifies that nothing queued survives Close.
+func TestSubscriberSession_CloseDiscardsQueue(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+
+	sub := broker.NewSubscriberSession("sub1", c1, netip.MustParseAddrPort("127.0.0.1:9001"))
+	sub.Enqueue(protocol.Data{MsgID: 1})
+	sub.Close()
+
+	if publication, ok := sub.Dequeue(); ok {
+		t.Fatalf("expected the queue to be discarded, got %+v", publication)
+	}
+}
+
+// TestSubscriberSession_CloseWakesDequeue verifies that a sender waiting on an
+// empty queue stops when the session closes.
+func TestSubscriberSession_CloseWakesDequeue(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+
+	sub := broker.NewSubscriberSession("sub1", c1, netip.MustParseAddrPort("127.0.0.1:9001"))
+
+	stopped := make(chan struct{})
+	go func() {
+		sub.Dequeue()
+		close(stopped)
+	}()
+
+	time.Sleep(10 * time.Millisecond)
+	sub.Close()
+
+	select {
+	case <-stopped:
+	case <-time.After(100 * time.Millisecond):
+		t.Fatalf("Dequeue did not return after Close")
 	}
 }
 
@@ -93,7 +145,7 @@ func TestSubscriberSession_EnqueueClosed(t *testing.T) {
 	defer c2.Close()
 
 	addr := netip.MustParseAddrPort("127.0.0.1:9001")
-	sub := broker.NewSubscriberSession("sub1", c1, addr, 10)
+	sub := broker.NewSubscriberSession("sub1", c1, addr)
 
 	if err := sub.Close(); err != nil {
 		t.Fatalf("Close failed: %v", err)
@@ -112,7 +164,7 @@ func TestSubscriberSession_CloseIdempotence(t *testing.T) {
 	defer c2.Close()
 
 	addr := netip.MustParseAddrPort("127.0.0.1:9001")
-	sub := broker.NewSubscriberSession("sub1", c1, addr, 10)
+	sub := broker.NewSubscriberSession("sub1", c1, addr)
 
 	// Multiple closes must not panic or error
 	for i := 0; i < 3; i++ {
@@ -129,7 +181,7 @@ func TestSubscriberSession_AddPopDrainNodes(t *testing.T) {
 	defer c2.Close()
 
 	addr := netip.MustParseAddrPort("127.0.0.1:9001")
-	sub := broker.NewSubscriberSession("sub1", c1, addr, 10)
+	sub := broker.NewSubscriberSession("sub1", c1, addr)
 
 	node1 := broker.NewTrieNode("north")
 	node2 := broker.NewTrieNode("station1")
