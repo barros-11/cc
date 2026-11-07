@@ -50,7 +50,6 @@ import (
 	"fmt"
 	"os"
 
-	// Our own packages: import path = module name (src/go.mod) + directory.
 	"cc/broker"
 	"cc/publisher"
 	"cc/subscriber"
@@ -61,9 +60,7 @@ const usage = `usage:
   cc publisher  --id <id> --config <absolute path>
   cc subscriber --id <id> --config <absolute path>`
 
-// roles maps each subcommand to its package's Run. Functions are values in Go,
-// so they can be stored in a map; all three share the type
-// func(id, configPath string) error.
+// roles maps each subcommand to its package's Run.
 var roles = map[string]func(id, configPath string) error{
 	"broker":     broker.Run,
 	"publisher":  publisher.Run,
@@ -71,16 +68,13 @@ var roles = map[string]func(id, configPath string) error{
 }
 
 func main() {
-	// os.Args is the full command line as a []string (a slice): os.Args[0] is
-	// the program path, so the subcommand is os.Args[1]. args[1:] is a
-	// sub-slice that drops the first element.
 	role, id, configPath, err := parseArgs(os.Args[1:])
 	if err != nil {
 		if !errors.Is(err, flag.ErrHelp) {
 			fmt.Fprintln(os.Stderr, "cc:", err)
 		}
 		fmt.Fprintln(os.Stderr, usage)
-		os.Exit(2) // conventional exit code for bad command-line usage
+		os.Exit(2)
 	}
 
 	if err := roles[role](id, configPath); err != nil {
@@ -90,27 +84,19 @@ func main() {
 }
 
 // parseArgs validates "<role> --id <id> --config <path>" and returns its parts.
-// Go functions can return several values; by convention the error is last.
 func parseArgs(args []string) (role, id, configPath string, err error) {
 	if len(args) == 0 {
 		return "", "", "", errors.New("missing role")
 	}
 	role = args[0]
-	// The "comma ok" idiom: a map lookup returns the value and whether the key
-	// was present.
 	if _, ok := roles[role]; !ok {
 		return "", "", "", fmt.Errorf("unknown role %q", role)
 	}
 
-	// The flag package parses options. A FlagSet is an independent parser, so
-	// we can parse only the arguments after the subcommand. ContinueOnError
-	// makes Parse return an error instead of exiting, so main decides the exit
-	// code. Go's flag package accepts both -id and --id.
+	// ContinueOnError returns the error instead of exiting, so main picks the exit code.
 	fs := flag.NewFlagSet(role, flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	fs.Usage = func() {} // main prints our own usage text
-	// fs.String registers an option and returns a *string (a pointer) that
-	// Parse fills in; *idFlag reads the value it points to.
+	fs.Usage = func() {}
 	idFlag := fs.String("id", "", "process identifier")
 	configFlag := fs.String("config", "", "absolute path to the configuration file")
 	if err := fs.Parse(args[1:]); err != nil {
