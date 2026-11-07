@@ -8,10 +8,9 @@ import (
 	"cc/broker"
 	"cc/common"
 	"cc/protocol"
-	"cc/transport"
 )
 
-// helper to instantiate a test broker with memory transport
+// helper to instantiate a test broker with a fake transport
 func createTestBroker() *broker.Broker {
 	cfg := common.Config{
 		Bind:        "127.0.0.1",
@@ -21,7 +20,7 @@ func createTestBroker() *broker.Broker {
 		Duration:    10 * time.Second,
 	}
 	b := broker.NewBroker("broker-test", cfg)
-	b.Transport = transport.New(nil, transport.Config{})
+	b.Transport = newFakeTransport()
 	return b
 }
 

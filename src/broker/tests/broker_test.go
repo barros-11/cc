@@ -143,7 +143,7 @@ func TestBroker_SubscriberSender(t *testing.T) {
 	// Wait briefly for worker to send to transport
 	time.Sleep(30 * time.Millisecond)
 
-	sent := b.Transport.SentData()
+	sent := b.Transport.(*fakeTransport).SentData()
 	if len(sent) != 1 || sent[0].MsgID != 777 {
 		t.Fatalf("expected 1 sent datagram with MsgID 777, got %+v", sent)
 	}
@@ -169,7 +169,7 @@ func TestBroker_SubscriberSender_DiscardsQueueOnClose(t *testing.T) {
 
 	b.SubscriberSender(sub)
 
-	if sent := b.Transport.SentData(); len(sent) != 0 {
+	if sent := b.Transport.(*fakeTransport).SentData(); len(sent) != 0 {
 		t.Fatalf("expected nothing sent after Close, got %d datagrams", len(sent))
 	}
 }
@@ -194,7 +194,7 @@ func TestBroker_SubscriberSender_SkipsCancelledFilter(t *testing.T) {
 	time.Sleep(30 * time.Millisecond)
 	sub.Close()
 
-	sent := b.Transport.SentData()
+	sent := b.Transport.(*fakeTransport).SentData()
 	if len(sent) != 1 || sent[0].MsgID != 2 {
 		t.Fatalf("expected only MsgID 2 to be sent, got %+v", sent)
 	}
@@ -233,9 +233,9 @@ func TestBroker_CheckEvictions(t *testing.T) {
 	b.Subscribers["subKeepRecentAck"] = subKeepRecentAck
 
 	// Configure transport unacked states
-	b.Transport.SetUnacked(addr1, 3, time.Now().Add(-300*time.Millisecond)) // > 200ms -> EVICT
-	b.Transport.SetUnacked(addr2, 0, time.Time{})                           // 0 unacked -> KEEP
-	b.Transport.SetUnacked(addr3, 2, time.Now().Add(-10*time.Millisecond))  // recent ACK -> KEEP
+	b.Transport.(*fakeTransport).SetUnacked(addr1, 3, time.Now().Add(-300*time.Millisecond)) // > 200ms -> EVICT
+	b.Transport.(*fakeTransport).SetUnacked(addr2, 0, time.Time{})                           // 0 unacked -> KEEP
+	b.Transport.(*fakeTransport).SetUnacked(addr3, 2, time.Now().Add(-10*time.Millisecond))  // recent ACK -> KEEP
 
 	// Run eviction check
 	b.CheckEvictions()
