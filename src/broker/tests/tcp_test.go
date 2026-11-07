@@ -174,7 +174,7 @@ func TestHandleClient_InvalidFirstFrame(t *testing.T) {
 	go b.HandleClient(serverConn)
 
 	// Sending SUBSCRIBE before HELLO is invalid protocol behavior
-	if err := protocol.WriteFrame(clientConn, protocol.Subscribe{Filter: "test/*"}); err != nil {
+	if err := protocol.WriteFrame(clientConn, protocol.Subscribe{Filter: "test/*", QoS: protocol.G1}); err != nil {
 		t.Fatalf("failed to send invalid frame: %v", err)
 	}
 

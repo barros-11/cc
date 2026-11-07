@@ -7,7 +7,7 @@
 //
 //   - import net, open sockets, start goroutines or read the clock
 //   - assign seq numbers, ACK or retransmit (package transport), or dedup
-//   - match topics against filters (package common)
+//   - match topics against filters (package broker)
 //   - import any other package of this module
 //
 // # API (planned)

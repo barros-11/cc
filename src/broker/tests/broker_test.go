@@ -137,7 +137,7 @@ func TestBroker_SubscriberSender(t *testing.T) {
 	go b.SubscriberSender(sub)
 
 	// Enqueue message
-	msg := protocol.Data{MsgID: 777, Topic: "test/metric"}
+	msg := protocol.Data{QoS: protocol.G1, MsgID: 777, Topic: "test/metric"}
 	sub.Enqueue(msg)
 
 	// Wait briefly for worker to send to transport
@@ -234,7 +234,7 @@ func TestBroker_CheckEvictions(t *testing.T) {
 
 	// Configure transport unacked states
 	b.Transport.SetUnacked(addr1, 3, time.Now().Add(-300*time.Millisecond)) // > 200ms -> EVICT
-	b.Transport.SetUnacked(addr2, 0, time.Time{})                          // 0 unacked -> KEEP
+	b.Transport.SetUnacked(addr2, 0, time.Time{})                           // 0 unacked -> KEEP
 	b.Transport.SetUnacked(addr3, 2, time.Now().Add(-10*time.Millisecond))  // recent ACK -> KEEP
 
 	// Run eviction check

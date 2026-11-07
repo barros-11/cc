@@ -73,8 +73,3 @@
 //	A log left by an earlier run is replaced (O_TRUNC). msg_ids restart at 1 on
 //	every run, so appending would mix runs and break the log comparison.
 package common
-
-// Work items
-//
-//
-// OPEN(common): data structure for matching at the broker (scan each subscriber's filters vs a trie); must be justified in the report
