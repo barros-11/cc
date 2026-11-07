@@ -1,5 +1,4 @@
-// Package common parses the config file, writes the publication/delivery log,
-// and matches topics against subscription filters.
+// Package common parses the config file and writes the publication/delivery log.
 //
 // # Must not
 //
@@ -40,16 +39,6 @@
 //	func (l *Log) Write(topic string, msgID uint32) error
 //	func (l *Log) Close() error
 //
-//	// Match: topic equals filter, or filter ends in "/*" and topic starts with
-//	// filter minus the "*". Topics always have 3 levels, so this is enough.
-//	func Match(filter, topic string) bool
-//
-//	// EffectiveQoS returns the qos for delivering a publication on topic, sent
-//	// by its publisher with qos flow, to one subscriber holding subs: the
-//	// highest qos among matching filters, capped at flow. ok is false when no
-//	// filter matches.
-//	func EffectiveQoS(subs []Sub, topic string, flow protocol.QoS) (q protocol.QoS, ok bool)
-//
 // Clock: log timestamps are time.Now().UnixMilli(), wall clock, not time since
 // start. No helper until a second caller needs one.
 //
@@ -78,6 +67,11 @@
 // From D3 (msg_id):
 //
 //	Logged as its decimal string.
+//
+// Log file:
+//
+//	A log left by an earlier run is replaced (O_TRUNC). msg_ids restart at 1 on
+//	every run, so appending would mix runs and break the log comparison.
 package common
 
 // Work items
@@ -85,8 +79,5 @@ package common
 // TODO(common): LoadConfig line handling: strip "#" comments, split on the first "=", trim, collect repeated keys in file order
 // TODO(common): LoadConfig values: first term + name=value options for publish/subscribe/at; seconds and rate with strconv.ParseFloat (accepts 2 and 2.5)
 // TODO(common): test LoadConfig with the three example configs from the assignment (Figura 4)
-// TODO(common): write OpenLog, Write, Close
-// TODO(common): write Match and EffectiveQoS; table test: full topic, station/*, region/*, non-matching region, overlapping filters with mixed qos, flow qos 1 capping a qos 2 filter
 //
-// OPEN(common): log file that already exists: truncate (O_TRUNC) or append (O_APPEND)?
 // OPEN(common): data structure for matching at the broker (scan each subscriber's filters vs a trie); must be justified in the report
