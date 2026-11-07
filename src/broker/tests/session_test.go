@@ -183,8 +183,8 @@ func TestSubscriberSession_AddPopDrainNodes(t *testing.T) {
 	addr := netip.MustParseAddrPort("127.0.0.1:9001")
 	sub := broker.NewSubscriberSession("sub1", c1, addr)
 
-	node1 := broker.NewTrieNode("north")
-	node2 := broker.NewTrieNode("station1")
+	node1 := broker.NewTrieNode()
+	node2 := broker.NewTrieNode()
 
 	sub.AddNode("north/*", node1)
 	sub.AddNode("north/station1/*", node2)

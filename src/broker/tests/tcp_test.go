@@ -19,16 +19,40 @@ func createTestBroker() *broker.Broker {
 		EvictAfter:  2 * time.Second,
 		Duration:    10 * time.Second,
 	}
-	b := broker.NewBroker("broker-test", cfg)
+	b := broker.NewBroker(cfg)
 	b.Transport = newFakeTransport()
 	return b
+}
+
+// loopbackTCPPair returns both ends of a real TCP connection on 127.0.0.1, since HandleClient takes the client IP from it.
+func loopbackTCPPair(t *testing.T) (client, server net.Conn) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer listener.Close()
+
+	client, err = net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	server, err = listener.Accept()
+	if err != nil {
+		t.Fatalf("accept: %v", err)
+	}
+	t.Cleanup(func() {
+		client.Close()
+		server.Close()
+	})
+	return client, server
 }
 
 // TestHandleClient_PublisherLifecycle tests complete publisher lifecycle:
 // HELLO -> HELLO_OK -> registered -> BYE -> cleaned up.
 func TestHandleClient_PublisherLifecycle(t *testing.T) {
 	b := createTestBroker()
-	clientConn, serverConn := net.Pipe()
+	clientConn, serverConn := loopbackTCPPair(t)
 	defer clientConn.Close()
 
 	// Launch server handler
@@ -84,7 +108,7 @@ func TestHandleClient_PublisherLifecycle(t *testing.T) {
 // HELLO -> HELLO_OK -> SUBSCRIBE -> UNSUBSCRIBE -> BYE.
 func TestHandleClient_SubscriberLifecycle(t *testing.T) {
 	b := createTestBroker()
-	clientConn, serverConn := net.Pipe()
+	clientConn, serverConn := loopbackTCPPair(t)
 	defer clientConn.Close()
 
 	go b.HandleClient(serverConn)
@@ -167,7 +191,7 @@ func TestHandleClient_SubscriberLifecycle(t *testing.T) {
 // TestHandleClient_InvalidFirstFrame ensures invalid first frame causes immediate termination.
 func TestHandleClient_InvalidFirstFrame(t *testing.T) {
 	b := createTestBroker()
-	clientConn, serverConn := net.Pipe()
+	clientConn, serverConn := loopbackTCPPair(t)
 	defer clientConn.Close()
 
 	go b.HandleClient(serverConn)
@@ -192,7 +216,7 @@ func TestHandleClient_InvalidFirstFrame(t *testing.T) {
 // TestHandleClient_UnexpectedDisconnect ensures defer cleans up on abrupt TCP drop.
 func TestHandleClient_UnexpectedDisconnect(t *testing.T) {
 	b := createTestBroker()
-	clientConn, serverConn := net.Pipe()
+	clientConn, serverConn := loopbackTCPPair(t)
 
 	go b.HandleClient(serverConn)
 

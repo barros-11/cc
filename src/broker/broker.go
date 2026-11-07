@@ -22,10 +22,8 @@ type EventTransport interface {
 	Close() error
 }
 
-// Broker coordinates publisher registrations, topic subscriptions,
-// and datagram fan-out deliveries over UDP and TCP.
+// Broker holds the sessions, the subscription trie and the sockets of the broker role.
 type Broker struct {
-	ID          string
 	Cfg         common.Config
 	Trie        *Trie
 	Subscribers map[string]*SubscriberSession
@@ -36,10 +34,9 @@ type Broker struct {
 	Done        chan struct{}
 }
 
-// NewBroker creates an unstarted Broker instance initialized with the given configuration.
-func NewBroker(id string, cfg common.Config) *Broker {
+// NewBroker returns a Broker with empty tables; Run sets its transport and listener.
+func NewBroker(cfg common.Config) *Broker {
 	return &Broker{
-		ID:          id,
 		Cfg:         cfg,
 		Trie:        NewTrie(),
 		Subscribers: make(map[string]*SubscriberSession),
@@ -48,28 +45,23 @@ func NewBroker(id string, cfg common.Config) *Broker {
 	}
 }
 
-// Run starts the broker role, binds sockets, serves TCP and UDP traffic,
-// and terminates when the configured duration expires.
+// Run serves SubControl and EventCast until duration has passed since process start.
 func Run(id, configPath string) error {
-	// Record start timestamp for mathematically rigorous duration calculation
 	start := time.Now()
 
-	// 1. Load configuration
 	cfg, err := common.LoadConfig(configPath)
 	if err != nil {
 		return fmt.Errorf("broker %s load config: %w", id, err)
 	}
 
-	b := NewBroker(id, cfg)
+	b := NewBroker(cfg)
 
-	// 2. Open UDP socket for EventCast data traffic
 	udpAddr := fmt.Sprintf("%s:%d", cfg.Bind, cfg.DataPort)
 	udpConn, err := net.ListenPacket("udp", udpAddr)
 	if err != nil {
 		return fmt.Errorf("broker %s listen udp %s: %w", id, udpAddr, err)
 	}
 
-	// Initialize transport layer with default window and RTO
 	connection := transport.New(udpConn, transport.Config{
 		Window:     1,
 		RTO:        200 * time.Millisecond,
@@ -77,12 +69,10 @@ func Run(id, configPath string) error {
 	})
 	b.Transport = connection
 
-	// 3. Start UDP event dispatch loop
 	go func() {
 		_ = connection.Serve(b.Deliver)
 	}()
 
-	// 4. Open TCP listener for SubControl connections
 	tcpAddr := fmt.Sprintf("%s:%d", cfg.Bind, cfg.ControlPort)
 	listener, err := net.Listen("tcp", tcpAddr)
 	if err != nil {
@@ -91,30 +81,25 @@ func Run(id, configPath string) error {
 	}
 	b.TCPListener = listener
 
-	// 5. Start TCP accept loop
 	go b.AcceptTCP()
-
-	// 6. Start eviction loop for unacknowledged subscribers
 	go b.EvictionLoop()
 
 	fmt.Fprintf(os.Stderr, "broker %s started (control: %s, data: %s)\n", id, tcpAddr, udpAddr)
 
-	// 7. Wait until duration expires (mathematically deducting setup duration)
 	remaining := cfg.Duration - time.Since(start)
 	if remaining > 0 {
 		<-time.After(remaining)
 	}
 
-	// 8. Graceful shutdown: close sockets and signal goroutines
 	b.Close()
 	return nil
 }
 
-// Close stops all active listeners, closes client connections, and signals shutdown.
+// Close ends every session and closes the sockets; later calls do nothing.
 func (b *Broker) Close() {
 	select {
 	case <-b.Done:
-		return // already closed
+		return
 	default:
 		close(b.Done)
 	}
@@ -123,7 +108,6 @@ func (b *Broker) Close() {
 		_ = b.TCPListener.Close()
 	}
 
-	// Close all subscriber sessions to terminate their sender goroutines and TCP sockets
 	b.Mu.Lock()
 	for _, sub := range b.Subscribers {
 		_ = sub.Close()
@@ -140,30 +124,21 @@ func (b *Broker) Close() {
 	}
 }
 
-// Deliver is the transport.Serve callback invoked on the UDP read loop.
-// It matches the published topic against the subscription Trie and enqueues
-// datagram copies to matching subscribers with the appropriate effective QoS.
-// This function must NOT block: Enqueue is strictly non-blocking.
+// Deliver is the transport.Serve callback: it queues one copy per matching subscriber, with its effective qos, and never blocks.
 func (b *Broker) Deliver(from netip.AddrPort, d protocol.Data) {
-	// Find all matching subscribers and compute their effective QoS in one pass
 	matches := b.Trie.Match(d.Topic, d.QoS)
 	if len(matches) == 0 {
 		return
 	}
 
 	for sub, effQoS := range matches {
-		// Clone publication data with the subscriber's effective QoS and original MsgID
 		dCopy := d
 		dCopy.QoS = effQoS
-
-		// Non-blocking enqueue: a slow or frozen subscriber must not stall the
-		// central UDP read loop
 		sub.Enqueue(dCopy)
 	}
 }
 
-// SubscriberSender runs in a dedicated goroutine per subscriber session and sends
-// its queued publications until the session closes.
+// SubscriberSender sends one subscriber's queued publications until its session closes.
 func (b *Broker) SubscriberSender(sub *SubscriberSession) {
 	for {
 		d, ok := sub.Dequeue()
@@ -171,18 +146,17 @@ func (b *Broker) SubscriberSender(sub *SubscriberSession) {
 			return
 		}
 
-		// The filter may have been cancelled while this publication was queued
 		if _, subscribed := b.Trie.Match(d.Topic, d.QoS)[sub]; !subscribed {
 			continue
 		}
 
 		if err := b.Transport.Send(sub.DataAddr, d); err != nil {
-			return // session closed or transport shutdown
+			return
 		}
 	}
 }
 
-// EvictionLoop runs periodic checks to evict unresponsive subscribers.
+// EvictionLoop runs CheckEvictions every 100 ms until Close.
 func (b *Broker) EvictionLoop() {
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
@@ -197,9 +171,7 @@ func (b *Broker) EvictionLoop() {
 	}
 }
 
-// CheckEvictions inspects all active subscribers. If a subscriber has pending
-// unacknowledged datagrams (Unacked > 0) and has not confirmed anything for
-// longer than evict_after, its TCP connection is closed to trigger eviction.
+// CheckEvictions closes the session of every subscriber with pending datagrams and no ACK for evict_after.
 func (b *Broker) CheckEvictions() {
 	b.Mu.RLock()
 	subs := make([]*SubscriberSession, 0, len(b.Subscribers))
@@ -211,15 +183,8 @@ func (b *Broker) CheckEvictions() {
 	now := time.Now()
 	for _, s := range subs {
 		n, lastAck := b.Transport.Unacked(s.DataAddr)
-		if n > 0 {
-			refTime := lastAck
-			if refTime.IsZero() {
-				refTime = s.CreatedAt
-			}
-			if now.Sub(refTime) >= b.Cfg.EvictAfter {
-				// Closing TCP sends FIN to subscriber and triggers cleanup in handleSubscriber
-				_ = s.Close()
-			}
+		if n > 0 && now.Sub(lastAck) >= b.Cfg.EvictAfter {
+			_ = s.Close()
 		}
 	}
 }

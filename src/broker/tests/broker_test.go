@@ -212,7 +212,6 @@ func TestBroker_CheckEvictions(t *testing.T) {
 	defer c2.Close()
 	addr1 := netip.MustParseAddrPort("127.0.0.1:9001")
 	subEvict := broker.NewSubscriberSession("subEvict", c1, addr1)
-	subEvict.CreatedAt = time.Now().Add(-500 * time.Millisecond)
 
 	// subKeepNoPending: has 0 unacked datagrams
 	c3, c4 := net.Pipe()
