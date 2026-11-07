@@ -3,21 +3,6 @@
 // subscriber with a matching filter, with separate delivery state per
 // subscriber.
 //
-// # Package Structure
-//
-// The broker package is modularized across four core files and a dedicated test suite:
-//
-//   - broker.go: Central orchestrator (Broker struct, NewBroker, Run, Deliver,
-//     SubscriberSender, EvictionLoop, CheckEvictions, Close).
-//   - session.go: Client state tracking (PublisherSession, SubscriberSession with its outgoing queue,
-//     thread-safe node tracking via Nodes, PopNode, DrainNodes).
-//   - trie.go: 3-level hierarchical topic prefix tree (Trie, TrieNode), wildcard matching,
-//     and single-pass effective QoS computation.
-//   - tcp.go: SubControl connection management (AcceptTCP, HandleClient, HandlePublisher,
-//     HandleSubscriber), HELLO/HELLO_OK handshake, and SUBSCRIBE/UNSUBSCRIBE/BYE event loops.
-//   - tests/: Comprehensive unit and integration test suite covering normal execution paths
-//     and all failure/exception branches (session_test.go, trie_test.go, tcp_test.go, broker_test.go).
-//
 // # Must not
 //
 //   - write a log (the broker has none; its behaviour shows in captures)
@@ -39,7 +24,8 @@
 //     filter was cancelled while queued, and calls transport.Send.
 //  5. Eviction: a subscriber with Unacked n > 0 and no ACK for evict_after is
 //     evicted: end its session.
-//  6. At duration: return nil. Process exit closes every socket.
+//  6. At duration (from process start): Close ends every session and closes
+//     the sockets, then Run returns nil.
 //
 // Ending a session: close its TCP connection, RemovePeer, drop its queue,
 // remove it from the table.
@@ -54,10 +40,9 @@
 //
 //   - Overlapping filters are resolved here, so a subscriber gets one datagram
 //     per publication, not one per matching filter.
-//   - Topic tree implementation: 3-level fixed hierarchy (region/station/metric).
-//     Wildcard "/*" is valid only at the end. Subscribers are registered directly on
-//     the corresponding level node (no dummy wildcard nodes). Map key uses session pointer
-//     (Subs map[*SubscriberSession]protocol.QoS) for O(1) matching with zero string cloning.
+//   - Topic trie with the fixed 3 levels region/station/metric. A filter's
+//     subscribers sit on the node of the filter without its "/*", so Match
+//     walks at most 3 nodes and collects every subscriber on the way.
 //
 // From D2:
 //
@@ -74,56 +59,48 @@
 //   - Phase 4 needs no header change: split horizon uses the datagram source
 //     address, a line of brokers has no loops, no TTL.
 //
-// Eviction (assignment):
+// Eviction (assignment: after evict_after without any confirmation while
+// data is pending, not earlier, not much later):
 //
-//   - Evict a subscriber that confirmed nothing for evict_after seconds while data
-//     is pending for it; not earlier, not much later.
-//   - Checked via background EvictionLoop (100ms ticker) calling transport.Unacked(addr).
-//     When pending n > 0 and elapsed time since last ACK (or session creation) >= evict_after,
-//     sub.Close() is called. This closes the TCP socket, sending TCP FIN (graded in capture)
-//     and triggering complete O(1) session and Trie cleanup.
+//   - EvictionLoop checks every 100 ms. A subscriber with Unacked n > 0 and
+//     no ACK for evict_after (counted from AddPeer if it never ACKed) gets
+//     sub.Close: the TCP FIN shows in the capture, and HandleSubscriber
+//     removes the session, its filters and its queue.
 //
-// Duration & Precision:
+// Queue:
 //
-//   - Measured from process start in Run: elapsed setup time is subtracted so that the
-//     broker waits for exactly remaining = cfg.Duration - time.Since(start) before Close().
+//   - No size limit, and Enqueue never drops or waits: the publisher's
+//     datagram is already ACKed, so a drop would lose it for good, and a
+//     frozen subscriber must not stall the UDP read loop. Eviction bounds a
+//     frozen subscriber's queue.
+//   - On UNSUBSCRIBE, SubscriberSender re-checks Trie.Match before each send,
+//     so queued publications that no longer match are skipped; only a
+//     datagram already sent can still arrive.
 //
-// Deadlock Prevention:
+// Duplicates:
 //
-//   - Topic tree lock (Trie.Mu) and session lock (SubscriberSession.Mu) are strictly NEVER nested.
-//     Trie.Mu is released before calling session methods (AddNode, PopNode, DrainNodes).
+//   - The broker does not dedup. A publisher's retransmission (its ACK was
+//     lost) is forwarded again; in G2 the subscriber drops it, in G1 it is
+//     logged twice, as the assignment requires.
+//
+// Locks:
+//
+//   - Trie.mu and SubscriberSession.mu are never held together: the trie
+//     lock is released before AddNode, and PopNode/DrainNodes return before
+//     it is taken.
 package broker
 
-// Work items (Status & Resolution)
+// Work items
 //
-// [DONE] TODO(broker): Run skeleton: LoadConfig, UDP socket + transport.New + go Serve, TCP listen, accept loop, return at duration
-// [DONE] TODO(broker): session table and per-connection ReadFrame loop: HELLO -> AddPeer + HELLO_OK, BYE/EOF/error -> end session
-// [DONE] TODO(broker): SUBSCRIBE/UNSUBSCRIBE update the session's filters under the table lock
-// [DONE] TODO(broker): deliver callback: DATA -> Trie.Match -> queue per subscriber
-// [DONE] TODO(broker): per-subscriber goroutine + queue calling transport.Send
-// [DONE] TODO(broker): eviction check with transport.Unacked; end the session
-// [TODO] TODO(report): justify the topic trie over scanning each subscriber's filters
-// [TODO] TODO(broker): phase 4: Dial each peer as role broker and forward between brokers (needs the phase 4 OPEN items)
-// [DONE] TODO(test): two subscribers, SIGSTOP one: the other keeps receiving; the stopped one is evicted after evict_after (TCP FIN in the capture) -> Tested in tests/broker_test.go
-// [DONE] TODO(test): unsubscribe mid-run: capture shows no new DATA for that filter after the UNSUBSCRIBE segment -> Tested in tests/tcp_test.go
+// TODO(broker): eviction clock counts from the last ACK, so a subscriber idle longer than evict_after can be evicted on its next datagram; needs transport to report when the oldest pending datagram was sent
+// TODO(broker): retries give up after 5 x 200 ms, well before evict_after, so a subscriber frozen for less than evict_after loses data
+// TODO(broker): SubscriberSender exits on any Send error and leaves the session registered
+// TODO(broker): a second session with the same id replaces the first, and the first one's cleanup then deletes it
+// TODO(broker): Deliver does not check that the sender is a publisher
+// TODO(broker): phase 4: Dial each peer as role broker and forward between brokers
+// TODO(report): justify the topic trie over scanning each subscriber's filters
+// TODO(test): two subscribers, SIGSTOP one: the other keeps receiving; the stopped one is evicted after evict_after (TCP FIN in the capture)
+// TODO(test): unsubscribe mid-run: capture shows no new DATA for that filter after the UNSUBSCRIBE segment
 //
-// Architectural Resolutions to OPEN Items:
-//
-// RESOLVED OPEN(decision4): per-subscriber queue size and what happens when it is full:
-//   The queue has no size limit and sub.Enqueue never drops: the publisher's datagram is already
-//   ACKed, so a drop would lose it for good. Enqueue never waits either, so a frozen subscriber
-//   (e.g. SIGSTOP) never blocks the broker's central UDP read loop or other subscribers.
-//   Eviction bounds a frozen subscriber's queue. Known limit: a subscriber that keeps ACKing but
-//   is slower than its publishers is never evicted, so its queue keeps growing.
-//
-// RESOLVED OPEN(decision4): exactly when the evict_after clock starts/stops:
-//   Evaluated against transport.Unacked: starts when n > 0 unacked datagrams exist, measured
-//   against the timestamp of the last received ACK (or session creation time if no ACK was ever received).
-//
-// RESOLVED OPEN(decision4): does the broker also dedup incoming duplicates in G2 before forwarding:
-//   In G2, deduplication is hop-by-hop in transport layer; broker forwarding relies on transport.
-//
+// OPEN(broker): a subscriber that keeps ACKing but is slower than its publishers is never evicted, so its queue keeps growing
 // OPEN(decision4): phase 4: who initiates the session between two peers, flooding vs subscription propagation, route summarization, qos between brokers
-//
-// RESOLVED OPEN(broker): on UNSUBSCRIBE, datagrams already queued (not yet sent) that matched only that filter: drop or send?
-//   Drop. SubscriberSender checks Trie.Match right before each send, so queued publications that no longer match are skipped; only a datagram already being sent can still arrive (D2).
