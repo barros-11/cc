@@ -112,7 +112,7 @@ func (b *Broker) HandlePublisher(conn net.Conn, id string, addr netip.AddrPort) 
 // It launches the per-subscriber UDP sender worker, processes SUBSCRIBE and UNSUBSCRIBE
 // frames, and guarantees complete cleanup upon disconnection or eviction.
 func (b *Broker) HandleSubscriber(conn net.Conn, id string, addr netip.AddrPort) {
-	sub := NewSubscriberSession(id, conn, addr, 100)
+	sub := NewSubscriberSession(id, conn, addr)
 
 	b.Mu.Lock()
 	b.Subscribers[id] = sub
@@ -123,12 +123,12 @@ func (b *Broker) HandleSubscriber(conn net.Conn, id string, addr netip.AddrPort)
 		delete(b.Subscribers, id)
 		b.Mu.Unlock()
 
-		// Remove from all Trie nodes in O(1) and close outgoing queue
+		// Remove from all Trie nodes in O(1) and discard the outgoing queue
 		b.Trie.RemoveSubscriber(sub)
 		sub.Close()
 	}()
 
-	// Launch dedicated worker goroutine to drain sub.Queue and send via UDP
+	// Launch dedicated worker goroutine to drain the queue and send via UDP
 	go b.SubscriberSender(sub)
 
 	// Control loop: process SUBSCRIBE / UNSUBSCRIBE frames in arrival order

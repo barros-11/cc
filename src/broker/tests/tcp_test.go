@@ -8,10 +8,9 @@ import (
 	"cc/broker"
 	"cc/common"
 	"cc/protocol"
-	"cc/transport"
 )
 
-// helper to instantiate a test broker with memory transport
+// helper to instantiate a test broker with a fake transport
 func createTestBroker() *broker.Broker {
 	cfg := common.Config{
 		Bind:        "127.0.0.1",
@@ -21,7 +20,7 @@ func createTestBroker() *broker.Broker {
 		Duration:    10 * time.Second,
 	}
 	b := broker.NewBroker("broker-test", cfg)
-	b.Transport = transport.New(nil, transport.Config{})
+	b.Transport = newFakeTransport()
 	return b
 }
 
@@ -174,7 +173,7 @@ func TestHandleClient_InvalidFirstFrame(t *testing.T) {
 	go b.HandleClient(serverConn)
 
 	// Sending SUBSCRIBE before HELLO is invalid protocol behavior
-	if err := protocol.WriteFrame(clientConn, protocol.Subscribe{Filter: "test/*"}); err != nil {
+	if err := protocol.WriteFrame(clientConn, protocol.Subscribe{Filter: "test/*", QoS: protocol.G1}); err != nil {
 		t.Fatalf("failed to send invalid frame: %v", err)
 	}
 

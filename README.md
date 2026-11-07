@@ -20,6 +20,14 @@ go vet ./...
 go test ./...
 ```
 
+Fuzz the decoders (one target per run; a failing input is saved under
+`testdata/fuzz/` and runs with every `go test` from then on, so commit it):
+
+```sh
+go test -run '^$' -fuzz '^FuzzDecodeEvent$' -fuzztime 30s ./protocol/
+go test -run '^$' -fuzz '^FuzzReadFrame$'   -fuzztime 30s ./protocol/
+```
+
 ## Delivery
 
 `CC-TP2-PL<Turno>-G<Grupo>.zip`, with at its root:

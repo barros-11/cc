@@ -36,34 +36,37 @@ type SubscriberSession struct {
 	DataAddr  netip.AddrPort // IP and UDP port where EventCast datagrams are delivered
 	CreatedAt time.Time      // Timestamp when session was established
 
-	// Queue is a buffered channel holding outgoing publications.
-	// A dedicated goroutine drains this channel and calls transport.Send,
-	// ensuring a slow/frozen subscriber never blocks other subscribers.
-	Queue chan protocol.Data
-
-	// mu protects concurrent access to closed state and Nodes map.
+	// mu protects concurrent access to closed state, the queue and Nodes map.
 	mu     sync.Mutex
 	closed bool
+
+	// queue holds outgoing publications. It has no size limit because dropping
+	// would lose a publication already ACKed to its publisher; eviction bounds it.
+	queue []protocol.Data
+
+	// queueChanged wakes Dequeue when a publication arrives or the session closes.
+	queueChanged *sync.Cond
 
 	// Nodes maps a subscription filter string (e.g. "north/*") to the exact
 	// TrieNode where this subscriber is registered.
 	Nodes map[string]*TrieNode
 }
 
-// NewSubscriberSession constructs a new subscriber session with a buffered queue.
-func NewSubscriberSession(id string, conn net.Conn, addr netip.AddrPort, queueSize int) *SubscriberSession {
-	return &SubscriberSession{
+// NewSubscriberSession constructs a new subscriber session with an empty queue.
+func NewSubscriberSession(id string, conn net.Conn, addr netip.AddrPort) *SubscriberSession {
+	session := &SubscriberSession{
 		ID:        id,
 		TCPConn:   conn,
 		DataAddr:  addr,
 		CreatedAt: time.Now(),
-		Queue:     make(chan protocol.Data, queueSize),
 		Nodes:     make(map[string]*TrieNode),
 	}
+	session.queueChanged = sync.NewCond(&session.mu)
+	return session
 }
 
-// Enqueue attempts to place a publication onto the subscriber's outgoing queue.
-// It never blocks the caller: if the queue is full, it drops the message and returns false.
+// Enqueue adds a publication to the subscriber's outgoing queue without ever
+// waiting for the subscriber. It returns false only if the session is closed.
 func (s *SubscriberSession) Enqueue(d protocol.Data) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -72,18 +75,32 @@ func (s *SubscriberSession) Enqueue(d protocol.Data) bool {
 		return false
 	}
 
-	select {
-	case s.Queue <- d:
-		return true
-	default:
-		// Queue is full: subscriber is too slow or frozen.
-		// Dropping prevents the broker's dispatch loop from blocking.
-		return false
-	}
+	s.queue = append(s.queue, d)
+	s.queueChanged.Signal()
+	return true
 }
 
-// Close closes the subscriber's TCP connection and marks the session as closed.
-// It is safe to call Close multiple times concurrently.
+// Dequeue blocks until a publication is queued and returns the oldest one.
+// It returns false once the session is closed.
+func (s *SubscriberSession) Dequeue() (protocol.Data, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for len(s.queue) == 0 && !s.closed {
+		s.queueChanged.Wait()
+	}
+	if s.closed {
+		return protocol.Data{}, false
+	}
+
+	next := s.queue[0]
+	s.queue[0] = protocol.Data{} // lets the payload be freed while the queue lives on
+	s.queue = s.queue[1:]
+	return next, true
+}
+
+// Close closes the subscriber's TCP connection, discards its queue and marks
+// the session as closed. It is safe to call Close multiple times concurrently.
 func (s *SubscriberSession) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -98,7 +115,8 @@ func (s *SubscriberSession) Close() error {
 		err = s.TCPConn.Close()
 	}
 
-	close(s.Queue)
+	s.queue = nil
+	s.queueChanged.Broadcast()
 	return err
 }
 

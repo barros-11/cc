@@ -9,7 +9,7 @@
 //
 //   - broker.go: Central orchestrator (Broker struct, NewBroker, Run, Deliver,
 //     SubscriberSender, EvictionLoop, CheckEvictions, Close).
-//   - session.go: Client state tracking (PublisherSession, SubscriberSession with buffered Queue,
+//   - session.go: Client state tracking (PublisherSession, SubscriberSession with its outgoing queue,
 //     thread-safe node tracking via Nodes, PopNode, DrainNodes).
 //   - trie.go: 3-level hierarchical topic prefix tree (Trie, TrieNode), wildcard matching,
 //     and single-pass effective QoS computation.
@@ -21,7 +21,7 @@
 // # Must not
 //
 //   - write a log (the broker has none; its behaviour shows in captures)
-//   - build or parse bytes (protocol) or match filters itself (common.EffectiveQoS)
+//   - build or parse bytes (protocol)
 //   - import publisher or subscriber
 //
 // # Flow
@@ -32,10 +32,11 @@
 //     id, data addr = TCP remote IP + udp_port), AddPeer, reply HELLO_OK with
 //     data_port. SUBSCRIBE/UNSUBSCRIBE: update that session's filters. BYE,
 //     EOF or read error: end the session.
-//  3. Serve's deliver, DATA from a publisher: for each subscriber session,
-//     common.EffectiveQoS(filters, topic, d.QoS); when ok, queue a copy with
-//     QoS = that result. Same MsgID; transport.Send sets a new seq.
-//  4. Per subscriber: a goroutine takes from its queue and calls transport.Send.
+//  3. Serve's deliver, DATA: Trie.Match returns each matching subscriber with
+//     its effective qos; queue a copy with QoS = that result. Same MsgID;
+//     transport.Send sets a new seq.
+//  4. Per subscriber: a goroutine takes from its queue, skips publications whose
+//     filter was cancelled while queued, and calls transport.Send.
 //  5. Eviction: a subscriber with Unacked n > 0 and no ACK for evict_after is
 //     evicted: end its session.
 //  6. At duration: return nil. Process exit closes every socket.
@@ -44,7 +45,7 @@
 // remove it from the table.
 //
 // Concurrency: goroutine per TCP connection, one UDP read loop that dispatches,
-// one goroutine + buffered channel per subscriber (a frozen subscriber only blocks
+// one goroutine + queue per subscriber (a frozen subscriber only blocks
 // its own goroutine), RWMutex on the subscription table and topic Trie.
 //
 // # Decisions
@@ -98,9 +99,10 @@ package broker
 // [DONE] TODO(broker): Run skeleton: LoadConfig, UDP socket + transport.New + go Serve, TCP listen, accept loop, return at duration
 // [DONE] TODO(broker): session table and per-connection ReadFrame loop: HELLO -> AddPeer + HELLO_OK, BYE/EOF/error -> end session
 // [DONE] TODO(broker): SUBSCRIBE/UNSUBSCRIBE update the session's filters under the table lock
-// [DONE] TODO(broker): deliver callback: DATA from a publisher session -> EffectiveQoS per subscriber -> queue
-// [DONE] TODO(broker): per-subscriber goroutine + buffered channel calling transport.Send
+// [DONE] TODO(broker): deliver callback: DATA -> Trie.Match -> queue per subscriber
+// [DONE] TODO(broker): per-subscriber goroutine + queue calling transport.Send
 // [DONE] TODO(broker): eviction check with transport.Unacked; end the session
+// [TODO] TODO(report): justify the topic trie over scanning each subscriber's filters
 // [TODO] TODO(broker): phase 4: Dial each peer as role broker and forward between brokers (needs the phase 4 OPEN items)
 // [DONE] TODO(test): two subscribers, SIGSTOP one: the other keeps receiving; the stopped one is evicted after evict_after (TCP FIN in the capture) -> Tested in tests/broker_test.go
 // [DONE] TODO(test): unsubscribe mid-run: capture shows no new DATA for that filter after the UNSUBSCRIBE segment -> Tested in tests/tcp_test.go
@@ -108,9 +110,11 @@ package broker
 // Architectural Resolutions to OPEN Items:
 //
 // RESOLVED OPEN(decision4): per-subscriber queue size and what happens when it is full:
-//   Queue size is 100 (buffered channel). When full, sub.Enqueue drops the datagram via
-//   non-blocking select/default. This isolates subscribers so a frozen subscriber (e.g. SIGSTOP)
-//   never blocks the broker's central UDP read loop or other subscribers.
+//   The queue has no size limit and sub.Enqueue never drops: the publisher's datagram is already
+//   ACKed, so a drop would lose it for good. Enqueue never waits either, so a frozen subscriber
+//   (e.g. SIGSTOP) never blocks the broker's central UDP read loop or other subscribers.
+//   Eviction bounds a frozen subscriber's queue. Known limit: a subscriber that keeps ACKing but
+//   is slower than its publishers is never evicted, so its queue keeps growing.
 //
 // RESOLVED OPEN(decision4): exactly when the evict_after clock starts/stops:
 //   Evaluated against transport.Unacked: starts when n > 0 unacked datagrams exist, measured
@@ -122,4 +126,4 @@ package broker
 // OPEN(decision4): phase 4: who initiates the session between two peers, flooding vs subscription propagation, route summarization, qos between brokers
 //
 // RESOLVED OPEN(broker): on UNSUBSCRIBE, datagrams already queued (not yet sent) that matched only that filter: drop or send?
-//   Datagrams already in the outgoing queue when UNSUBSCRIBE is processed are transmitted (as permitted by D2: "datagrams already in flight can still arrive"), while new arrivals immediately stop matching in the Trie.
+//   Drop. SubscriberSender checks Trie.Match right before each send, so queued publications that no longer match are skipped; only a datagram already being sent can still arrive (D2).

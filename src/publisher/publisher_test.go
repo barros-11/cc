@@ -1,0 +1,192 @@
+package publisher
+
+import (
+	"errors"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"cc/common"
+	"cc/protocol"
+)
+
+var testBrokerData = netip.MustParseAddrPort("127.0.0.1:7311")
+
+// fakeSender records sent datagrams, fails from failFromSend on, and reports pendingCounts in turn.
+type fakeSender struct {
+	mutex         sync.Mutex
+	sent          []protocol.Data
+	failFromSend  int
+	pendingCounts []int
+}
+
+func (sender *fakeSender) Send(peer netip.AddrPort, data protocol.Data) error {
+	sender.mutex.Lock()
+	defer sender.mutex.Unlock()
+	if sender.failFromSend > 0 && len(sender.sent)+1 >= sender.failFromSend {
+		return errors.New("send failed")
+	}
+	sender.sent = append(sender.sent, data)
+	return nil
+}
+
+func (sender *fakeSender) Unacked(peer netip.AddrPort) (int, time.Time) {
+	sender.mutex.Lock()
+	defer sender.mutex.Unlock()
+	pending := sender.pendingCounts[0]
+	if len(sender.pendingCounts) > 1 {
+		sender.pendingCounts = sender.pendingCounts[1:]
+	}
+	return pending, time.Time{}
+}
+
+func newTestPublisher(t *testing.T, sender eventSender) (*flowPublisher, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "pub1.log")
+	publicationLog, err := common.OpenLog(path, "pub1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { publicationLog.Close() })
+	return &flowPublisher{sender: sender, brokerData: testBrokerData, publicationLog: publicationLog}, path
+}
+
+// loggedPublications returns the "<topic> <msg_id>" part of every log line.
+func loggedPublications(t *testing.T, path string) []string {
+	t.Helper()
+	contents, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var publications []string
+	for line := range strings.Lines(string(contents)) {
+		fields := strings.Fields(line)
+		publications = append(publications, fields[2]+" "+fields[3])
+	}
+	return publications
+}
+
+func TestPublishAllSendsAndLogsEveryMessageOnce(t *testing.T) {
+	sender := &fakeSender{}
+	flows, path := newTestPublisher(t, sender)
+
+	err := flows.publishAll([]common.Flow{
+		{Topic: "north/station7/temperature", QoS: protocol.G1, Count: 30, Rate: 2000},
+		{Topic: "north/station7/humidity", QoS: protocol.G2, Count: 20, Rate: 2000},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(sender.sent) != 50 {
+		t.Fatalf("expected 50 datagrams, got %d", len(sender.sent))
+	}
+
+	var msgIDs []uint32
+	var sentPublications []string
+	for _, data := range sender.sent {
+		msgIDs = append(msgIDs, data.MsgID)
+		sentPublications = append(sentPublications, data.Topic+" "+strconv.Itoa(int(data.MsgID)))
+
+		expectedQoS := protocol.G1
+		if data.Topic == "north/station7/humidity" {
+			expectedQoS = protocol.G2
+		}
+		if data.QoS != expectedQoS {
+			t.Fatalf("%s sent with qos %d", data.Topic, data.QoS)
+		}
+		if len(data.Payload) == 0 || len(data.Payload) >= 100 {
+			t.Fatalf("payload of %d bytes", len(data.Payload))
+		}
+	}
+
+	slices.Sort(msgIDs)
+	for index, msgID := range msgIDs {
+		if msgID != uint32(index+1) {
+			t.Fatalf("msg_ids are not 1..50 without gaps: %v", msgIDs)
+		}
+	}
+
+	logged := loggedPublications(t, path)
+	slices.Sort(logged)
+	slices.Sort(sentPublications)
+	if !slices.Equal(logged, sentPublications) {
+		t.Fatalf("log and datagrams differ:\nlog:  %v\nsent: %v", logged, sentPublications)
+	}
+}
+
+func TestPublishAllKeepsRateAndRunsFlowsInParallel(t *testing.T) {
+	flows, _ := newTestPublisher(t, &fakeSender{})
+
+	// Each flow alone takes 5 intervals of 20ms, so 100ms
+	start := time.Now()
+	err := flows.publishAll([]common.Flow{
+		{Topic: "north/station7/temperature", QoS: protocol.G1, Count: 6, Rate: 50},
+		{Topic: "north/station7/humidity", QoS: protocol.G1, Count: 6, Rate: 50},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	elapsed := time.Since(start)
+	if elapsed < 95*time.Millisecond {
+		t.Fatalf("published too fast: %v", elapsed)
+	}
+	if elapsed >= 190*time.Millisecond {
+		t.Fatalf("flows did not overlap: %v", elapsed)
+	}
+}
+
+func TestPublishFlowStopsAtSendFailureWithMessageLogged(t *testing.T) {
+	sender := &fakeSender{failFromSend: 3}
+	flows, path := newTestPublisher(t, sender)
+
+	err := flows.publishAll([]common.Flow{
+		{Topic: "north/station7/temperature", QoS: protocol.G1, Count: 10, Rate: 2000},
+	})
+	if err == nil {
+		t.Fatal("expected the send error")
+	}
+
+	expected := []string{
+		"north/station7/temperature 1",
+		"north/station7/temperature 2",
+		"north/station7/temperature 3",
+	}
+	if logged := loggedPublications(t, path); !slices.Equal(logged, expected) {
+		t.Fatalf("expected %v, got %v", expected, logged)
+	}
+}
+
+func TestWaitForConfirmation(t *testing.T) {
+	tests := []struct {
+		name          string
+		pendingCounts []int
+		drain         time.Duration
+		minimum       time.Duration
+		maximum       time.Duration
+	}{
+		{"nothing pending returns at once", []int{0}, time.Second, 0, 15 * time.Millisecond},
+		{"returns when the last ACK arrives", []int{2, 1, 0}, time.Second, 2 * confirmationPollInterval, 200 * time.Millisecond},
+		{"gives up when drain passes", []int{1}, 100 * time.Millisecond, 100 * time.Millisecond, 200 * time.Millisecond},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			sender := &fakeSender{pendingCounts: test.pendingCounts}
+
+			start := time.Now()
+			waitForConfirmation(sender, testBrokerData, test.drain)
+
+			if elapsed := time.Since(start); elapsed < test.minimum || elapsed > test.maximum {
+				t.Fatalf("took %v, expected between %v and %v", elapsed, test.minimum, test.maximum)
+			}
+		})
+	}
+}

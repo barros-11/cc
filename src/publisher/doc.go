@@ -34,14 +34,14 @@
 //	   would double loss odds and clutter captures). The publisher generates
 //	   its own small synthetic payloads (< ~100 bytes), so this is a cap in the
 //	   publisher, not something to handle.
+//
+// Flows:
+//
+//	Flows run in parallel, one goroutine each, sharing the msg_id counter:
+//	each keeps its own rate and start_after applies to all of them at once.
+//	drain counts from the last message of the slowest flow.
 package publisher
 
 // Work items
 //
-// TODO(publisher): Run skeleton: LoadConfig, OpenLog, UDP socket + transport.New + go Serve, Dial, return at the end of drain
-// TODO(publisher): wait start_after, then the paced loop per flow with time.Ticker; one msg_id counter for all flows
-// TODO(publisher): synthetic payload under 100 bytes
-// TODO(publisher): drain: poll Unacked until 0 or drain passes, then BYE
-// TODO(test): pub log line count equals the sum of count over publish entries; msg_ids 1..N, no gaps
-//
-// OPEN(publisher): several publish flows: run them in parallel (one goroutine each) or one after another?
+// OPEN(decision4): Window and RTO are fixed in Run, like in the broker; revisit with transport

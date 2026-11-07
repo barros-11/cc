@@ -13,6 +13,15 @@ import (
 	"cc/transport"
 )
 
+// EventTransport is the part of transport.Conn the broker uses, so tests can fake it.
+type EventTransport interface {
+	AddPeer(peer netip.AddrPort)
+	RemovePeer(peer netip.AddrPort)
+	Send(peer netip.AddrPort, data protocol.Data) error
+	Unacked(peer netip.AddrPort) (int, time.Time)
+	Close() error
+}
+
 // Broker coordinates publisher registrations, topic subscriptions,
 // and datagram fan-out deliveries over UDP and TCP.
 type Broker struct {
@@ -22,7 +31,7 @@ type Broker struct {
 	Subscribers map[string]*SubscriberSession
 	PubSessions map[string]*PublisherSession
 	Mu          sync.RWMutex
-	Transport   *transport.Conn
+	Transport   EventTransport
 	TCPListener net.Listener
 	Done        chan struct{}
 }
@@ -61,15 +70,16 @@ func Run(id, configPath string) error {
 	}
 
 	// Initialize transport layer with default window and RTO
-	b.Transport = transport.New(udpConn, transport.Config{
+	connection := transport.New(udpConn, transport.Config{
 		Window:     1,
 		RTO:        200 * time.Millisecond,
 		MaxRetries: 5,
 	})
+	b.Transport = connection
 
 	// 3. Start UDP event dispatch loop
 	go func() {
-		_ = b.Transport.Serve(b.Deliver)
+		_ = connection.Serve(b.Deliver)
 	}()
 
 	// 4. Open TCP listener for SubControl connections
@@ -146,16 +156,26 @@ func (b *Broker) Deliver(from netip.AddrPort, d protocol.Data) {
 		dCopy := d
 		dCopy.QoS = effQoS
 
-		// Non-blocking enqueue: slow or frozen subscribers will drop datagrams
-		// instead of blocking the central UDP read loop
+		// Non-blocking enqueue: a slow or frozen subscriber must not stall the
+		// central UDP read loop
 		sub.Enqueue(dCopy)
 	}
 }
 
-// SubscriberSender runs in a dedicated goroutine per subscriber session.
-// It drains the subscriber's queue and sends datagrams through the transport layer.
+// SubscriberSender runs in a dedicated goroutine per subscriber session and sends
+// its queued publications until the session closes.
 func (b *Broker) SubscriberSender(sub *SubscriberSession) {
-	for d := range sub.Queue {
+	for {
+		d, ok := sub.Dequeue()
+		if !ok {
+			return
+		}
+
+		// The filter may have been cancelled while this publication was queued
+		if _, subscribed := b.Trie.Match(d.Topic, d.QoS)[sub]; !subscribed {
+			continue
+		}
+
 		if err := b.Transport.Send(sub.DataAddr, d); err != nil {
 			return // session closed or transport shutdown
 		}
