@@ -1,47 +1,8 @@
-// Package publisher runs the publisher (sensor) role: opens a session with its
-// broker, publishes each configured flow at its rate, logs every message, and
-// keeps retransmitting until all are confirmed or drain runs out. Run is the
-// only export.
+// Package publisher runs the publisher (sensor) role.
 //
-// # Must not
-//
-//   - receive or log DATA (it only gets ACKs)
-//   - import broker or subscriber
-//
-// # Flow
-//
-//  1. LoadConfig, OpenLog. UDP socket into transport.New, go Serve (for
-//     ACKs). transport.Dial(broker_control, RolePublisher, id): returns after
-//     HELLO_OK.
-//  2. Wait start_after.
-//  3. Per flow: count messages, one every 1/rate seconds (time.Ticker). Per
-//     message: next msg_id, small synthetic payload, Log.Write, transport.Send
-//     with the flow's qos. One log line per message, not per retransmission.
-//  4. After the last message: wait until Unacked is 0 or drain has passed,
-//     send BYE, return nil.
-//
-// # Decisions
-//
-// From D2:
-//
-//	Client starts the start_after timer after HELLO_OK.
-//
-// From D3:
-//
-//	msg_id : end-to-end, never changes across hops. uint32 counter per
-//	         publisher starting at 1. Logged as its decimal string.
-//	 - Keep every datagram under ~1400 bytes (avoid IP fragmentation, which
-//	   would double loss odds and clutter captures). The publisher generates
-//	   its own small synthetic payloads (< ~100 bytes), so this is a cap in the
-//	   publisher, not something to handle.
-//
-// Flows:
-//
-//	Flows run in parallel, one goroutine each, sharing the msg_id counter:
-//	each keeps its own rate and start_after applies to all of them at once.
-//	drain counts from the last message of the slowest flow.
+// Run opens a session with the broker, waits start_after, then publishes
+// every flow at the same time, each at its own rate. msg_ids start at 1 and
+// are shared by all flows. Each message is logged before it is sent. After
+// the last one, Run waits until every message is confirmed or drain has
+// passed, sends BYE and returns.
 package publisher
-
-// Work items
-//
-// OPEN(decision4): Window and RTO are fixed in Run, like in the broker; revisit with transport
