@@ -76,8 +76,5 @@ package common
 
 // Work items
 //
-// TODO(common): LoadConfig line handling: strip "#" comments, split on the first "=", trim, collect repeated keys in file order
-// TODO(common): LoadConfig values: first term + name=value options for publish/subscribe/at; seconds and rate with strconv.ParseFloat (accepts 2 and 2.5)
-// TODO(common): test LoadConfig with the three example configs from the assignment (Figura 4)
 //
 // OPEN(common): data structure for matching at the broker (scan each subscriber's filters vs a trie); must be justified in the report
