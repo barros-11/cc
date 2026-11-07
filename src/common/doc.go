@@ -6,39 +6,6 @@
 //   - import transport or any role package
 //   - validate config content: the teacher confirmed it is always valid
 //
-// # API (planned)
-//
-//	// Config holds every key; a role reads only its own. Seconds become
-//	// time.Duration.
-//	type Config struct {
-//	    Bind          string        // broker
-//	    ControlPort   int           // broker
-//	    DataPort      int           // broker
-//	    BrokerControl string        // publisher, subscriber: "ip:port"
-//	    Log           string        // publisher, subscriber: absolute path
-//	    Duration      time.Duration // broker, subscriber
-//	    StartAfter    time.Duration // publisher, counted from HELLO_OK
-//	    Drain         time.Duration // publisher
-//	    EvictAfter    time.Duration // broker
-//	    Peers         []string      // broker, phase 4: "ip:port"
-//	    Publish       []Flow        // publisher, file order
-//	    Subscribe     []Sub         // subscriber, file order
-//	    At            []At          // subscriber, file order
-//	}
-//	type Flow struct { Topic string; QoS protocol.QoS; Count int; Rate float64 }
-//	type Sub struct { Filter string; QoS protocol.QoS }
-//	type At struct { After time.Duration; Unsubscribe bool; Filter string; QoS protocol.QoS } // After counts from process start; QoS unused when Unsubscribe
-//
-//	// LoadConfig returns an error only for I/O.
-//	func LoadConfig(path string) (Config, error)
-//
-//	// Write appends "<unix_ms> <id> <topic> <msgID>\n" in one f.Write on an
-//	// *os.File (no bufio), so each line is in the kernel before Write returns
-//	// and survives SIGKILL. Safe for concurrent use: os.File serialises Writes.
-//	func OpenLog(path, id string) (*Log, error)
-//	func (l *Log) Write(topic string, msgID uint32) error
-//	func (l *Log) Close() error
-//
 // Clock: log timestamps are time.Now().UnixMilli(), wall clock, not time since
 // start. No helper until a second caller needs one.
 //
