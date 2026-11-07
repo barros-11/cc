@@ -10,54 +10,6 @@
 //   - match topics against filters (package broker)
 //   - import any other package of this module
 //
-// # API (planned)
-//
-//	// QoS holds the config value: G1 = 1, G2 = 2. Only this package converts
-//	// to and from the wire bit, so no other code sees 0/1.
-//	type QoS uint8
-//	const G1, G2 QoS = 1, 2
-//	type Role uint8 // RolePublisher = 1, RoleSubscriber = 2, RoleBroker = 3
-//
-//	func packTypeByte(messageType uint8, role Role, qos QoS) byte
-//	func unpackTypeByte(typeByte byte) (messageType uint8, role Role, qos QoS)
-//
-//	// SubControl, one struct per message type.
-//	type Hello struct { Role Role; UDPPort uint16; ID string }
-//	type HelloOK struct { DataPort uint16 }
-//	type Subscribe struct { Filter string; QoS QoS }
-//	type Unsubscribe struct { Filter string }
-//	type Bye struct{}
-//	type Control interface{ /* unexported method */ } // the five structs above
-//
-//	// WriteFrame encodes m and writes the whole frame in one w.Write call.
-//	// net.Conn serialises concurrent Writes, so frames written by two
-//	// goroutines to the same connection never interleave.
-//	// Errors: a string over 255 bytes, a frame over 65535 bytes, the write error.
-//	func WriteFrame(w io.Writer, m Control) error
-//
-//	// ReadFrame blocks until one whole frame is read and decoded. Returns
-//	// io.EOF on a clean close between frames, io.ErrUnexpectedEOF on EOF
-//	// inside a frame, ErrMalformed on length 0, unknown type or a body
-//	// shorter or longer than its fields. The caller closes the session on any
-//	// error.
-//	func ReadFrame(r io.Reader) (Control, error)
-//
-//	// EventCast.
-//	type Data struct { QoS QoS; Seq, MsgID uint32; Topic string; Payload []byte }
-//	type Ack struct { Seq uint32 }
-//	type Event interface{ /* unexported method */ } // Data and Ack
-//	// Error for an invalid qos, a topic over 255 bytes, or a datagram over
-//	// 65507 bytes (the largest UDP payload over IPv4).
-//	func (data Data) Encode() ([]byte, error)
-//	func (ack Ack) Encode() []byte
-//
-//	// DecodeEvent returns Data or Ack, or ErrMalformed (see D3 validation).
-//	// Copies Topic and Payload out of datagram: the UDP read loop reuses it
-//	// for the next datagram.
-//	func DecodeEvent(datagram []byte) (Event, error)
-//
-//	var ErrMalformed error
-//
 // # Decisions
 //
 // Encoding (applies to both protocols):
@@ -82,7 +34,8 @@
 //	[length: 2 bytes][typeByte: 1 byte][body]
 //	length counts typeByte + body. Max frame 65535. Receiver reads with
 //	io.ReadFull (TCP is a stream, Read can return partial data). Close the
-//	session on: length 0, unknown type, EOF in the middle of a frame.
+//	session on: length 0, unknown type, EOF in the middle of a frame, a body
+//	shorter than its fields or with bytes left after its last field.
 //	Justify the 2-byte fixed prefix in the report (alternative considered:
 //	MQTT-style variable length, rejected as more code for no gain here).
 //
@@ -123,6 +76,5 @@ package protocol
 //
 // TODO(report): SubControl and EventCast field tables (name, bytes, meaning) from D1-D3; justify the 2-byte length prefix
 //
-// OPEN(protocol): SubControl body with bytes left over after its last field: reject (ErrMalformed) or ignore?
 // OPEN(protocol): 16-bit seq instead of 32: saves 2 bytes on every DATA and ACK, and makes wraparound happen in a burst test. Safe only if RTO x MaxRetries is shorter than the time to send 65536 datagrams to one peer. Needs transport's seqBefore to become int16(a-b) < 0; agree with the transport owner first
 // OPEN(decision4): phase 4 broker<->broker additions to SubControl (types 6..15) and EventCast

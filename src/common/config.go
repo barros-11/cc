@@ -28,6 +28,7 @@ type Config struct {
 	At            []At          // subscriber, file order
 }
 
+// Flow is one publish key: count messages at rate per second.
 type Flow struct {
 	Topic string
 	QoS   protocol.QoS
@@ -35,6 +36,7 @@ type Flow struct {
 	Rate  float64
 }
 
+// Sub is one subscribe key, applied at start.
 type Sub struct {
 	Filter string
 	QoS    protocol.QoS

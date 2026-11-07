@@ -11,9 +11,10 @@ import (
 	"cc/protocol"
 )
 
+// Config sets the reliability of a Conn.
 type Config struct {
 	Window     int           // max unacked datagrams per peer, >= 1
-	RTO        time.Duration // OPEN(decision4)
+	RTO        time.Duration // retransmission timeout
 	MaxRetries int           // retransmissions before giving up on a datagram
 }
 
@@ -53,12 +54,14 @@ func norm(p netip.AddrPort) netip.AddrPort {
 	return netip.AddrPortFrom(p.Addr().Unmap(), p.Port())
 }
 
+// New takes over pc, the process's UDP socket; taking a PacketConn lets tests pass NewLossy.
 func New(pc net.PacketConn, cfg Config) *Conn {
 	c := &Conn{pc: pc, cfg: cfg, peers: map[netip.AddrPort]*peer{}}
 	c.cond = sync.NewCond(&c.mu)
 	return c
 }
 
+// LocalPort returns the UDP port announced in HELLO.
 func (c *Conn) LocalPort() uint16 { return uint16(c.pc.LocalAddr().(*net.UDPAddr).Port) }
 
 // Close stops retransmissions, unblocks Send and makes Serve return.
@@ -221,8 +224,7 @@ func (c *Conn) Serve(deliver func(from netip.AddrPort, d protocol.Data)) error {
 // seqBefore reports whether a comes before b, modulo 2^32.
 func seqBefore(a, b uint32) bool { return int32(a-b) < 0 }
 
-// ponytail: run.sh starts all roles at once, so retry a refused connect every
-// dialRetry for up to dialFor; make these config keys if 10 s proves wrong.
+// run.sh starts all roles at once, so Dial retries a refused connect every dialRetry for up to dialFor.
 const (
 	dialRetry        = 200 * time.Millisecond
 	dialFor          = 10 * time.Second
