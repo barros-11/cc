@@ -17,6 +17,7 @@ import (
 type EventTransport interface {
 	AddPeer(peer netip.AddrPort)
 	RemovePeer(peer netip.AddrPort)
+	WaitForWindow(peer netip.AddrPort) error
 	Send(peer netip.AddrPort, data protocol.Data) error
 	Unacked(peer netip.AddrPort) (int, time.Time)
 	Close() error
@@ -54,7 +55,7 @@ func Run(id, configPath string) error {
 		return fmt.Errorf("broker %s load config: %w", id, err)
 	}
 
-	b := NewBroker(cfg)
+	broker := NewBroker(cfg)
 
 	udpAddr := fmt.Sprintf("%s:%d", cfg.Bind, cfg.DataPort)
 	udpConn, err := net.ListenPacket("udp", udpAddr)
@@ -65,34 +66,43 @@ func Run(id, configPath string) error {
 	connection := transport.New(udpConn, transport.Config{
 		Window:     1,
 		RTO:        200 * time.Millisecond,
-		MaxRetries: 5,
+		MaxRetries: transport.UnlimitedRetries,
 	})
-	b.Transport = connection
+	broker.Transport = connection
 
+	serveFailure := make(chan error, 1)
 	go func() {
-		_ = connection.Serve(b.Deliver)
+		if err := connection.Serve(broker.Deliver); err != nil {
+			serveFailure <- err
+		}
 	}()
 
 	tcpAddr := fmt.Sprintf("%s:%d", cfg.Bind, cfg.ControlPort)
 	listener, err := net.Listen("tcp", tcpAddr)
 	if err != nil {
-		_ = b.Transport.Close()
+		_ = broker.Transport.Close()
 		return fmt.Errorf("broker %s listen tcp %s: %w", id, tcpAddr, err)
 	}
-	b.TCPListener = listener
+	broker.TCPListener = listener
 
-	go b.AcceptTCP()
-	go b.EvictionLoop()
+	go broker.AcceptTCP()
+	go broker.EvictionLoop()
 
 	fmt.Fprintf(os.Stderr, "broker %s started (control: %s, data: %s)\n", id, tcpAddr, udpAddr)
 
-	remaining := cfg.Duration - time.Since(start)
-	if remaining > 0 {
-		<-time.After(remaining)
-	}
+	return broker.RunUntil(cfg.Duration-time.Since(start), serveFailure)
+}
 
-	b.Close()
-	return nil
+// RunUntil waits for remaining to pass and closes the broker, or closes it early and returns the error if the event read loop fails.
+func (broker *Broker) RunUntil(remaining time.Duration, serveFailure <-chan error) error {
+	defer broker.Close()
+
+	select {
+	case <-time.After(remaining):
+		return nil
+	case err := <-serveFailure:
+		return fmt.Errorf("event read loop: %w", err)
+	}
 }
 
 // Close ends every session and closes the sockets; later calls do nothing.
@@ -124,33 +134,54 @@ func (b *Broker) Close() {
 	}
 }
 
-// Deliver is the transport.Serve callback: it queues one copy per matching subscriber, with its effective qos, and never blocks.
-func (b *Broker) Deliver(from netip.AddrPort, d protocol.Data) {
-	matches := b.Trie.Match(d.Topic, d.QoS)
+// Deliver is the transport.Serve callback: it ignores DATA not sent by a publisher, queues one copy per matching subscriber, with its effective qos, and never blocks.
+func (broker *Broker) Deliver(from netip.AddrPort, publication protocol.Data) {
+	if !broker.isPublisher(from) {
+		return
+	}
+
+	matches := broker.Trie.Match(publication.Topic, publication.QoS)
 	if len(matches) == 0 {
 		return
 	}
 
-	for sub, effQoS := range matches {
-		dCopy := d
-		dCopy.QoS = effQoS
-		sub.Enqueue(dCopy)
+	for subscriber, effectiveQoS := range matches {
+		delivery := publication
+		delivery.QoS = effectiveQoS
+		subscriber.Enqueue(delivery)
 	}
 }
 
-// SubscriberSender sends one subscriber's queued publications until its session closes.
-func (b *Broker) SubscriberSender(sub *SubscriberSession) {
+// isPublisher reports whether address belongs to a publisher session.
+func (broker *Broker) isPublisher(address netip.AddrPort) bool {
+	broker.Mu.RLock()
+	defer broker.Mu.RUnlock()
+
+	for _, publisher := range broker.PubSessions {
+		if publisher.DataAddr == address {
+			return true
+		}
+	}
+	return false
+}
+
+// SubscriberSender sends one subscriber's queued publications until its session closes; the filter check comes after the window wait, so an UNSUBSCRIBE during the wait counts.
+func (broker *Broker) SubscriberSender(subscriber *SubscriberSession) {
 	for {
-		d, ok := sub.Dequeue()
+		publication, ok := subscriber.Dequeue()
 		if !ok {
 			return
 		}
 
-		if _, subscribed := b.Trie.Match(d.Topic, d.QoS)[sub]; !subscribed {
+		if err := broker.Transport.WaitForWindow(subscriber.DataAddr); err != nil {
+			return
+		}
+
+		if _, subscribed := broker.Trie.Match(publication.Topic, publication.QoS)[subscriber]; !subscribed {
 			continue
 		}
 
-		if err := b.Transport.Send(sub.DataAddr, d); err != nil {
+		if err := broker.Transport.Send(subscriber.DataAddr, publication); err != nil {
 			return
 		}
 	}
@@ -171,20 +202,20 @@ func (b *Broker) EvictionLoop() {
 	}
 }
 
-// CheckEvictions closes the session of every subscriber with pending datagrams and no ACK for evict_after.
-func (b *Broker) CheckEvictions() {
-	b.Mu.RLock()
-	subs := make([]*SubscriberSession, 0, len(b.Subscribers))
-	for _, s := range b.Subscribers {
-		subs = append(subs, s)
+// CheckEvictions closes the session of every subscriber silent for evict_after while datagrams wait for its ACK.
+func (broker *Broker) CheckEvictions() {
+	broker.Mu.RLock()
+	subscribers := make([]*SubscriberSession, 0, len(broker.Subscribers))
+	for _, subscriber := range broker.Subscribers {
+		subscribers = append(subscribers, subscriber)
 	}
-	b.Mu.RUnlock()
+	broker.Mu.RUnlock()
 
 	now := time.Now()
-	for _, s := range subs {
-		n, lastAck := b.Transport.Unacked(s.DataAddr)
-		if n > 0 && now.Sub(lastAck) >= b.Cfg.EvictAfter {
-			_ = s.Close()
+	for _, subscriber := range subscribers {
+		waiting, silentSince := broker.Transport.Unacked(subscriber.DataAddr)
+		if waiting > 0 && now.Sub(silentSince) >= broker.Cfg.EvictAfter {
+			_ = subscriber.Close()
 		}
 	}
 }

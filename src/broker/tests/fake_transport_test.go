@@ -15,11 +15,14 @@ type fakeTransport struct {
 	sent    []protocol.Data
 	unacked map[netip.AddrPort]unackedState
 	closed  bool
+
+	windowReached chan struct{} // closed when the next WaitForWindow starts
+	windowRelease chan struct{} // closing it ends that WaitForWindow
 }
 
 type unackedState struct {
-	count   int
-	lastAck time.Time
+	count       int
+	silentSince time.Time
 }
 
 func newFakeTransport() *fakeTransport {
@@ -43,11 +46,33 @@ func (fake *fakeTransport) Send(peer netip.AddrPort, data protocol.Data) error {
 	return nil
 }
 
+// HoldNextWindowWait makes the next WaitForWindow block; it returns the channels described on the struct.
+func (fake *fakeTransport) HoldNextWindowWait() (reached, release chan struct{}) {
+	fake.mutex.Lock()
+	defer fake.mutex.Unlock()
+	fake.windowReached = make(chan struct{})
+	fake.windowRelease = make(chan struct{})
+	return fake.windowReached, fake.windowRelease
+}
+
+func (fake *fakeTransport) WaitForWindow(peer netip.AddrPort) error {
+	fake.mutex.Lock()
+	reached, release := fake.windowReached, fake.windowRelease
+	fake.windowReached, fake.windowRelease = nil, nil
+	fake.mutex.Unlock()
+
+	if reached != nil {
+		close(reached)
+		<-release
+	}
+	return nil
+}
+
 func (fake *fakeTransport) Unacked(peer netip.AddrPort) (int, time.Time) {
 	fake.mutex.Lock()
 	defer fake.mutex.Unlock()
 	state := fake.unacked[peer]
-	return state.count, state.lastAck
+	return state.count, state.silentSince
 }
 
 func (fake *fakeTransport) Close() error {
@@ -65,8 +90,8 @@ func (fake *fakeTransport) SentData() []protocol.Data {
 }
 
 // SetUnacked sets what Unacked reports for peer.
-func (fake *fakeTransport) SetUnacked(peer netip.AddrPort, count int, lastAck time.Time) {
+func (fake *fakeTransport) SetUnacked(peer netip.AddrPort, count int, silentSince time.Time) {
 	fake.mutex.Lock()
 	defer fake.mutex.Unlock()
-	fake.unacked[peer] = unackedState{count, lastAck}
+	fake.unacked[peer] = unackedState{count, silentSince}
 }

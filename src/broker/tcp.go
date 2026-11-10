@@ -18,8 +18,8 @@ func (b *Broker) AcceptTCP() {
 	}
 }
 
-// HandleClient expects HELLO as the first frame, accepts the client's UDP address, answers HELLO_OK and runs the session of its role.
-func (b *Broker) HandleClient(conn net.Conn) {
+// HandleClient expects HELLO as the first frame, accepts the client's UDP address and runs the session of its role.
+func (broker *Broker) HandleClient(conn net.Conn) {
 	defer conn.Close()
 
 	tcpAddr, ok := conn.RemoteAddr().(*net.TCPAddr)
@@ -37,38 +37,52 @@ func (b *Broker) HandleClient(conn net.Conn) {
 		return
 	}
 
-	clientUDPAddr := netip.AddrPortFrom(tcpAddr.AddrPort().Addr(), hello.UDPPort)
+	// Unmap so the address compares equal to the source addresses Serve reports.
+	clientUDPAddr := netip.AddrPortFrom(tcpAddr.AddrPort().Addr().Unmap(), hello.UDPPort)
 
-	b.Transport.AddPeer(clientUDPAddr)
-	defer b.Transport.RemovePeer(clientUDPAddr)
-
-	if err := protocol.WriteFrame(conn, protocol.HelloOK{DataPort: uint16(b.Cfg.DataPort)}); err != nil {
-		return
-	}
+	broker.Transport.AddPeer(clientUDPAddr)
+	defer broker.Transport.RemovePeer(clientUDPAddr)
 
 	switch hello.Role {
 	case protocol.RolePublisher:
-		b.HandlePublisher(conn, hello.ID, clientUDPAddr)
+		broker.HandlePublisher(conn, hello.ID, clientUDPAddr)
 	case protocol.RoleSubscriber:
-		b.HandleSubscriber(conn, hello.ID, clientUDPAddr)
+		broker.HandleSubscriber(conn, hello.ID, clientUDPAddr)
 	case protocol.RoleBroker:
 		// TODO(broker): phase 4 peer session
+		_ = broker.writeHelloOK(conn)
 	}
 }
 
-// HandlePublisher keeps a publisher registered until BYE or the connection closes.
-func (b *Broker) HandlePublisher(conn net.Conn, id string, addr netip.AddrPort) {
-	pub := NewPublisherSession(id, conn, addr)
+// writeHelloOK accepts the session; it comes after registration because the client may send DATA as soon as it reads this, and transport ACKs before Deliver.
+func (broker *Broker) writeHelloOK(conn net.Conn) error {
+	return protocol.WriteFrame(conn, protocol.HelloOK{DataPort: uint16(broker.Cfg.DataPort)})
+}
 
-	b.Mu.Lock()
-	b.PubSessions[id] = pub
-	b.Mu.Unlock()
+// HandlePublisher keeps a publisher registered until BYE or the connection closes; a new session with the same id closes this one.
+func (broker *Broker) HandlePublisher(conn net.Conn, id string, addr netip.AddrPort) {
+	publisher := NewPublisherSession(id, conn, addr)
+
+	broker.Mu.Lock()
+	replaced := broker.PubSessions[id]
+	broker.PubSessions[id] = publisher
+	broker.Mu.Unlock()
+
+	if replaced != nil {
+		_ = replaced.TCPConn.Close()
+	}
 
 	defer func() {
-		b.Mu.Lock()
-		delete(b.PubSessions, id)
-		b.Mu.Unlock()
+		broker.Mu.Lock()
+		if broker.PubSessions[id] == publisher {
+			delete(broker.PubSessions, id)
+		}
+		broker.Mu.Unlock()
 	}()
+
+	if err := broker.writeHelloOK(conn); err != nil {
+		return
+	}
 
 	for {
 		frame, err := protocol.ReadFrame(conn)
@@ -81,24 +95,35 @@ func (b *Broker) HandlePublisher(conn net.Conn, id string, addr netip.AddrPort) 
 	}
 }
 
-// HandleSubscriber starts the subscriber's sender and applies SUBSCRIBE and UNSUBSCRIBE in arrival order until BYE, close or eviction.
-func (b *Broker) HandleSubscriber(conn net.Conn, id string, addr netip.AddrPort) {
-	sub := NewSubscriberSession(id, conn, addr)
+// HandleSubscriber starts the subscriber's sender and applies SUBSCRIBE and UNSUBSCRIBE in arrival order until BYE, close or eviction; a new session with the same id closes this one.
+func (broker *Broker) HandleSubscriber(conn net.Conn, id string, addr netip.AddrPort) {
+	subscriber := NewSubscriberSession(id, conn, addr)
 
-	b.Mu.Lock()
-	b.Subscribers[id] = sub
-	b.Mu.Unlock()
+	broker.Mu.Lock()
+	replaced := broker.Subscribers[id]
+	broker.Subscribers[id] = subscriber
+	broker.Mu.Unlock()
+
+	if replaced != nil {
+		_ = replaced.Close()
+	}
 
 	defer func() {
-		b.Mu.Lock()
-		delete(b.Subscribers, id)
-		b.Mu.Unlock()
+		broker.Mu.Lock()
+		if broker.Subscribers[id] == subscriber {
+			delete(broker.Subscribers, id)
+		}
+		broker.Mu.Unlock()
 
-		b.Trie.RemoveSubscriber(sub)
-		sub.Close()
+		broker.Trie.RemoveSubscriber(subscriber)
+		subscriber.Close()
 	}()
 
-	go b.SubscriberSender(sub)
+	go broker.SubscriberSender(subscriber)
+
+	if err := broker.writeHelloOK(conn); err != nil {
+		return
+	}
 
 	for {
 		frame, err := protocol.ReadFrame(conn)
@@ -106,11 +131,11 @@ func (b *Broker) HandleSubscriber(conn net.Conn, id string, addr netip.AddrPort)
 			return
 		}
 
-		switch m := frame.(type) {
+		switch message := frame.(type) {
 		case protocol.Subscribe:
-			b.Trie.AddSubscription(sub, m.Filter, m.QoS)
+			broker.Trie.AddSubscription(subscriber, message.Filter, message.QoS)
 		case protocol.Unsubscribe:
-			b.Trie.RemoveSubscription(sub, m.Filter)
+			broker.Trie.RemoveSubscription(subscriber, message.Filter)
 		case protocol.Bye:
 			return
 		}

@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"errors"
 	"net"
 	"net/netip"
 	"testing"
@@ -13,6 +14,7 @@ import (
 // TestBroker_Deliver verifies fan-out delivery, effective QoS, and MsgID preservation.
 func TestBroker_Deliver(t *testing.T) {
 	b := createTestBroker()
+	registerTestPublisher(b)
 
 	// Create 2 subscribers: sub1 with G2 on north/*, sub2 with G1 on north/st1/temp
 	c1, c2 := net.Pipe()
@@ -53,30 +55,29 @@ func TestBroker_Deliver(t *testing.T) {
 	}
 }
 
-// TestBroker_Deliver_NoMatches verifies silent drop when no subscriber matches topic.
-func TestBroker_Deliver_NoMatches(t *testing.T) {
-	b := createTestBroker()
+// registerTestPublisher registers the publisher at testPublisherAddr, the source Deliver tests use.
+func registerTestPublisher(testBroker *broker.Broker) {
+	testBroker.PubSessions["testPublisher"] = broker.NewPublisherSession("testPublisher", nil, netip.MustParseAddrPort("127.0.0.1:7000"))
+}
 
-	c1, c2 := net.Pipe()
-	defer c1.Close()
-	defer c2.Close()
-	addr1 := netip.MustParseAddrPort("127.0.0.1:9001")
-	sub1 := broker.NewSubscriberSession("sub1", c1, addr1)
-	b.Trie.AddSubscription(sub1, "north/*", protocol.G2)
+// TestBroker_Deliver_IgnoresNonPublisherSource proves DATA from an address that is not a publisher reaches no subscriber.
+func TestBroker_Deliver_IgnoresNonPublisherSource(t *testing.T) {
+	testBroker := createTestBroker()
+	registerTestPublisher(testBroker)
 
-	// Publication on south/st1/temp matches nothing
-	pubData := protocol.Data{
-		QoS:   protocol.G1,
-		MsgID: 99,
-		Topic: "south/st1/temp",
-	}
+	sessionEnd, peerEnd := net.Pipe()
+	defer sessionEnd.Close()
+	defer peerEnd.Close()
+	subscriberAddress := netip.MustParseAddrPort("127.0.0.1:9001")
+	subscriber := broker.NewSubscriberSession("sub1", sessionEnd, subscriberAddress)
+	testBroker.Trie.AddSubscription(subscriber, "north/*", protocol.G1)
 
-	b.Deliver(netip.MustParseAddrPort("127.0.0.1:7000"), pubData)
+	testBroker.Deliver(subscriberAddress, protocol.Data{QoS: protocol.G1, MsgID: 99, Topic: "north/st1/temp"})
 
 	// The next publication out must be this marker, proving nothing was queued before it
-	sub1.Enqueue(protocol.Data{MsgID: 1})
-	if next := dequeueWithin(t, sub1); next.MsgID != 1 {
-		t.Fatalf("sub1 should not have received message for south topic: %+v", next)
+	subscriber.Enqueue(protocol.Data{MsgID: 1})
+	if next := dequeueWithin(t, subscriber); next.MsgID != 1 {
+		t.Fatalf("subscriber received DATA from a non-publisher: %+v", next)
 	}
 }
 
@@ -84,6 +85,7 @@ func TestBroker_Deliver_NoMatches(t *testing.T) {
 // neither blocks Deliver nor loses the publication.
 func TestBroker_Deliver_SlowSubscriberNonBlocking(t *testing.T) {
 	b := createTestBroker()
+	registerTestPublisher(b)
 
 	c1, c2 := net.Pipe()
 	defer c1.Close()
@@ -198,6 +200,70 @@ func TestBroker_SubscriberSender_SkipsCancelledFilter(t *testing.T) {
 	if len(sent) != 1 || sent[0].MsgID != 2 {
 		t.Fatalf("expected only MsgID 2 to be sent, got %+v", sent)
 	}
+}
+
+// TestBroker_SubscriberSender_SkipsFilterCancelledDuringWindowWait proves an UNSUBSCRIBE that lands while the sender waits for the window still stops the send.
+func TestBroker_SubscriberSender_SkipsFilterCancelledDuringWindowWait(t *testing.T) {
+	testBroker := createTestBroker()
+	fake := testBroker.Transport.(*fakeTransport)
+
+	sessionEnd, peerEnd := net.Pipe()
+	defer sessionEnd.Close()
+	defer peerEnd.Close()
+	subscriber := broker.NewSubscriberSession("sub1", sessionEnd, netip.MustParseAddrPort("127.0.0.1:9001"))
+	defer subscriber.Close()
+	testBroker.Trie.AddSubscription(subscriber, "north/*", protocol.G1)
+
+	reached, release := fake.HoldNextWindowWait()
+	subscriber.Enqueue(protocol.Data{QoS: protocol.G1, MsgID: 1, Topic: "north/st1/temp"})
+	go testBroker.SubscriberSender(subscriber)
+
+	select {
+	case <-reached:
+	case <-time.After(300 * time.Millisecond):
+		close(release)
+		t.Fatalf("sender did not wait for the window before checking the filter, sent %+v", fake.SentData())
+	}
+
+	testBroker.Trie.RemoveSubscription(subscriber, "north/*")
+	close(release)
+	time.Sleep(30 * time.Millisecond)
+
+	if sent := fake.SentData(); len(sent) != 0 {
+		t.Fatalf("expected nothing sent after UNSUBSCRIBE, got %+v", sent)
+	}
+}
+
+// TestBroker_RunUntil proves the broker stops at the deadline without error and stops at once with the error if the read loop fails.
+func TestBroker_RunUntil(t *testing.T) {
+	readFailure := errors.New("read failed")
+
+	t.Run("deadline", func(t *testing.T) {
+		testBroker := createTestBroker()
+		if err := testBroker.RunUntil(5*time.Millisecond, make(chan error)); err != nil {
+			t.Fatalf("RunUntil = %v, want nil", err)
+		}
+		<-testBroker.Done
+	})
+
+	t.Run("read loop failure", func(t *testing.T) {
+		testBroker := createTestBroker()
+		serveFailure := make(chan error, 1)
+		serveFailure <- readFailure
+
+		finished := make(chan error, 1)
+		go func() { finished <- testBroker.RunUntil(time.Hour, serveFailure) }()
+
+		select {
+		case err := <-finished:
+			if !errors.Is(err, readFailure) {
+				t.Fatalf("RunUntil = %v, want the read failure", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("RunUntil kept running after the read loop failed")
+		}
+		<-testBroker.Done
+	})
 }
 
 // TestBroker_CheckEvictions verifies that unresponsive subscribers with pending

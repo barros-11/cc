@@ -5,35 +5,35 @@
 // # Sessions
 //
 // Each TCP connection must start with HELLO. The broker adds the client's UDP
-// address (TCP remote IP + the HELLO port) as a transport peer and answers
-// HELLO_OK with its data port. A session ends on BYE, on TCP close, or when
-// the broker evicts the subscriber.
+// address (TCP remote IP + the HELLO port) as a transport peer, registers the
+// session and only then answers HELLO_OK with its data port. A session ends on BYE, on TCP close, when the
+// broker evicts the subscriber, or when a new session arrives with the same id.
 //
 // # Delivery
 //
-// For each DATA, the trie returns every subscriber with a matching filter
+// DATA from an address that is not a publisher session is ignored; transport
+// has already ACKed it. For each other DATA, the trie returns every subscriber with a matching filter
 // once, with the strongest matching qos capped at the publication's. Each
 // subscriber has its own unbounded queue and sender goroutine, so a frozen
 // subscriber delays only itself. Before each send the sender checks the
-// filter is still there, so nothing queued is sent after UNSUBSCRIBE. The
+// filter is still there, after waiting for its window, so nothing queued is
+// sent after UNSUBSCRIBE. A datagram already sent keeps being retransmitted. The
 // broker does not drop duplicates.
 //
 // # Eviction
 //
-// Every 100 ms, a subscriber with datagrams waiting for an ACK and no ACK for
-// evict_after has its TCP connection closed; its session, filters and queue
-// are removed.
+// Every 100 ms, a subscriber silent for evict_after has its TCP connection
+// closed; its session, filters and queue are removed. Silence counts only
+// while a datagram waits for its ACK, from the later of the last ACK and that
+// datagram's first send, so an idle subscriber is never evicted. The broker
+// retransmits without limit, so eviction is what ends retries to a silent
+// subscriber and one frozen for less than evict_after loses nothing.
 //
 // # Concurrency
 //
 // Trie.mu and SubscriberSession.mu are never held together.
 package broker
 
-// TODO(broker): eviction clock counts from the last ACK, so a subscriber idle longer than evict_after can be evicted on its next datagram; needs transport to report when the oldest pending datagram was sent
-// TODO(broker): retries give up after 5 x 200 ms, well before evict_after, so a subscriber frozen for less than evict_after loses data
-// TODO(broker): SubscriberSender exits on any Send error and leaves the session registered
-// TODO(broker): a second session with the same id replaces the first, and the first one's cleanup then deletes it
-// TODO(broker): Deliver does not check that the sender is a publisher
 // TODO(broker): phase 4: Dial each peer as role broker and forward between brokers
 // TODO(report): justify the topic trie over scanning each subscriber's filters
 // TODO(test): two subscribers, SIGSTOP one: the other keeps receiving; the stopped one is evicted after evict_after (TCP FIN in the capture)

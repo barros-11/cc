@@ -15,8 +15,11 @@ import (
 type Config struct {
 	Window     int           // max unacked datagrams per peer, >= 1
 	RTO        time.Duration // retransmission timeout
-	MaxRetries int           // retransmissions before giving up on a datagram
+	MaxRetries int           // retransmissions before giving up on a datagram, or UnlimitedRetries
 }
+
+// UnlimitedRetries keeps retransmitting a datagram until its ACK arrives or its peer is removed.
+const UnlimitedRetries = -1
 
 // Conn wraps the one UDP socket of a process.
 type Conn struct {
@@ -36,7 +39,8 @@ type peer struct {
 }
 
 type pending struct {
-	b        []byte
+	encoded  []byte
+	sentAt   time.Time // first send; retransmissions keep it
 	timeouts int
 	timer    *time.Timer
 }
@@ -76,14 +80,13 @@ func (c *Conn) Close() error {
 	return c.pc.Close()
 }
 
-// AddPeer accepts DATA/ACK from p. Adding a known peer keeps its state.
-// lastAck starts at the time of AddPeer, so a new peer is not instantly stale.
-func (c *Conn) AddPeer(p netip.AddrPort) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	p = norm(p)
-	if c.peers[p] == nil {
-		c.peers[p] = &peer{pending: map[uint32]*pending{}, lastAck: time.Now()}
+// AddPeer accepts DATA/ACK from address. Adding a known peer keeps its state.
+func (connection *Conn) AddPeer(address netip.AddrPort) {
+	connection.mu.Lock()
+	defer connection.mu.Unlock()
+	address = norm(address)
+	if connection.peers[address] == nil {
+		connection.peers[address] = &peer{pending: map[uint32]*pending{}}
 	}
 }
 
@@ -100,68 +103,96 @@ func (c *Conn) RemovePeer(p netip.AddrPort) {
 	}
 }
 
-// Send sets d.Seq to the next seq for to, blocks while to already has Window
-// unacked datagrams, sends and returns. The datagram is resent with the same
-// seq every RTO until its ACK arrives or MaxRetries retransmissions time out;
-// then it is dropped from pending (it no longer counts in Unacked).
-func (c *Conn) Send(to netip.AddrPort, d protocol.Data) error {
-	to = norm(to)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	var p *peer
+// waitForSlot blocks until to has room in its window and returns its peer state; the caller holds connection.mu.
+func (connection *Conn) waitForSlot(to netip.AddrPort) (*peer, error) {
 	for {
-		if c.closed {
-			return net.ErrClosed
+		if connection.closed {
+			return nil, net.ErrClosed
 		}
-		if p = c.peers[to]; p == nil {
-			return fmt.Errorf("transport: unknown peer %v", to)
+		destination := connection.peers[to]
+		if destination == nil {
+			return nil, fmt.Errorf("transport: unknown peer %v", to)
 		}
-		if len(p.pending) < c.cfg.Window {
-			break
+		if len(destination.pending) < connection.cfg.Window {
+			return destination, nil
 		}
-		c.cond.Wait()
+		connection.cond.Wait()
 	}
-	d.Seq = p.next
-	b, err := d.Encode()
-	if err != nil {
-		return err
-	}
-	p.next++
-	seq := d.Seq
-	pd := &pending{b: b}
-	pd.timer = time.AfterFunc(c.cfg.RTO, func() { c.timeout(to, p, seq) })
-	p.pending[seq] = pd
-	// A failed write stays pending: the retransmission timer retries it.
-	_, err = c.pc.WriteTo(b, net.UDPAddrFromAddrPort(to))
+}
+
+// WaitForWindow blocks until address has room in its window; it fails if the peer is removed or the Conn closes.
+func (connection *Conn) WaitForWindow(address netip.AddrPort) error {
+	connection.mu.Lock()
+	defer connection.mu.Unlock()
+	_, err := connection.waitForSlot(norm(address))
 	return err
 }
 
-func (c *Conn) timeout(to netip.AddrPort, p *peer, seq uint32) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	pd := p.pending[seq]
-	if pd == nil { // acked, peer removed or conn closed meanwhile
-		return
+// Send sets publication.Seq to the next seq for to, blocks while to already has Window
+// unacked datagrams, sends and returns. The datagram is resent with the same
+// seq every RTO until its ACK arrives, its peer is removed or MaxRetries
+// retransmissions time out; then it is dropped from pending (it no longer
+// counts in Unacked). A failed write is retried the same way, so it is not an error.
+func (connection *Conn) Send(to netip.AddrPort, publication protocol.Data) error {
+	to = norm(to)
+	connection.mu.Lock()
+	defer connection.mu.Unlock()
+	destination, err := connection.waitForSlot(to)
+	if err != nil {
+		return err
 	}
-	if pd.timeouts++; pd.timeouts > c.cfg.MaxRetries {
-		delete(p.pending, seq)
-		c.cond.Broadcast()
-		return
+	publication.Seq = destination.next
+	encoded, err := publication.Encode()
+	if err != nil {
+		return err
 	}
-	c.pc.WriteTo(pd.b, net.UDPAddrFromAddrPort(to)) // on error the next timeout retries
-	pd.timer.Reset(c.cfg.RTO)
+	destination.next++
+	seq := publication.Seq
+	waitingDatagram := &pending{encoded: encoded, sentAt: time.Now()}
+	waitingDatagram.timer = time.AfterFunc(connection.cfg.RTO, func() { connection.timeout(to, destination, seq) })
+	destination.pending[seq] = waitingDatagram
+	// A failed write stays pending: the retransmission timer retries it.
+	connection.pc.WriteTo(encoded, net.UDPAddrFromAddrPort(to))
+	return nil
 }
 
-// Unacked returns how many datagrams to peer wait for an ACK and when the last
-// ACK from peer arrived (AddPeer time if none yet). Zero values for unknown peers.
-func (c *Conn) Unacked(p netip.AddrPort) (n int, lastAck time.Time) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	pr := c.peers[norm(p)]
-	if pr == nil {
+func (connection *Conn) timeout(to netip.AddrPort, destination *peer, seq uint32) {
+	connection.mu.Lock()
+	defer connection.mu.Unlock()
+	waitingDatagram := destination.pending[seq]
+	if waitingDatagram == nil { // acked, peer removed or conn closed meanwhile
+		return
+	}
+	waitingDatagram.timeouts++
+	if connection.cfg.MaxRetries != UnlimitedRetries && waitingDatagram.timeouts > connection.cfg.MaxRetries {
+		delete(destination.pending, seq)
+		connection.cond.Broadcast()
+		return
+	}
+	connection.pc.WriteTo(waitingDatagram.encoded, net.UDPAddrFromAddrPort(to)) // on error the next timeout retries
+	waitingDatagram.timer.Reset(connection.cfg.RTO)
+}
+
+// Unacked returns how many datagrams to address wait for an ACK and when that
+// peer's silence began: the later of its last ACK and the first send of its
+// oldest waiting datagram, so idle time never counts. Zero values when nothing waits.
+func (connection *Conn) Unacked(address netip.AddrPort) (waiting int, silentSince time.Time) {
+	connection.mu.Lock()
+	defer connection.mu.Unlock()
+	silentPeer := connection.peers[norm(address)]
+	if silentPeer == nil || len(silentPeer.pending) == 0 {
 		return 0, time.Time{}
 	}
-	return len(pr.pending), pr.lastAck
+	silentSince = time.Now()
+	for _, datagram := range silentPeer.pending {
+		if datagram.sentAt.Before(silentSince) {
+			silentSince = datagram.sentAt
+		}
+	}
+	if silentPeer.lastAck.After(silentSince) {
+		silentSince = silentPeer.lastAck
+	}
+	return len(silentPeer.pending), silentSince
 }
 
 func (c *Conn) ack(from netip.AddrPort, seq uint32) {
