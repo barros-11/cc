@@ -1,9 +1,14 @@
 // Package subscriber runs the subscriber (operations centre) role.
 //
-// Not implemented yet: Run prints a line and returns.
+// Run opens a session with the broker, sends a SUBSCRIBE for each subscribe
+// key, sends each at action at its time from process start (in time order,
+// file order on ties) and logs every delivery. A G1 delivery is always
+// logged; a G2 delivery only the first time its (topic, msg_id) is seen. At
+// duration from process start it stops the at actions, sends BYE and
+// returns. If the broker ends the session first (eviction, shutdown or its
+// own BYE), Run closes the UDP socket at once, so nothing published later is
+// logged, and still returns only at duration. A failed log write or UDP read
+// loop ends Run with an error.
 package subscriber
 
-// TODO(subscriber): Run skeleton: start time, LoadConfig, OpenLog, UDP socket + transport.New + go Serve, Dial, initial SUBSCRIBEs, BYE and return at duration
-// TODO(subscriber): `at` scheduler with time.AfterFunc relative to process start
-// TODO(subscriber): deliver: log G1 always, G2 through a seen-set keyed by (topic, msg_id)
 // TODO(test): under loss, G1 logs show some duplicate (topic, msg_id) lines and G2 logs show none
