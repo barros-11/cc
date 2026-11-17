@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"bytes"
 	"math/rand/v2"
 	"net"
 	"net/netip"
@@ -21,7 +22,7 @@ func listen(t *testing.T) (net.PacketConn, netip.AddrPort) {
 }
 
 func TestSendServeLossy(t *testing.T) {
-	config := Config{Window: 4, RTO: 20 * time.Millisecond, MaxRetries: 100}
+	config := Config{MaxRetries: 100}
 	senderSocket, senderAddress := listen(t)
 	receiverSocket, receiverAddress := listen(t)
 	sender := New(&lossySocket{PacketConn: senderSocket, drop: 0.2, duplicate: 0.1, reorder: 0.1, random: rand.New(rand.NewPCG(1, 2))}, config)
@@ -79,7 +80,7 @@ func TestUnackedSilenceStartsAtFirstSend(t *testing.T) {
 	socket, _ := listen(t)
 	silentPeerSocket, silentPeer := listen(t)
 	defer silentPeerSocket.Close()
-	connection := New(socket, Config{Window: 2, RTO: 5 * time.Millisecond, MaxRetries: 1000})
+	connection := New(socket, Config{MaxRetries: 1000})
 	defer connection.Close()
 	connection.AddPeer(silentPeer)
 
@@ -119,9 +120,10 @@ func TestUnlimitedRetriesLastUntilPeerRemoved(t *testing.T) {
 	socket, _ := listen(t)
 	silentPeerSocket, silentPeer := listen(t)
 	defer silentPeerSocket.Close()
-	connection := New(socket, Config{Window: 1, RTO: 5 * time.Millisecond, MaxRetries: UnlimitedRetries})
+	connection := New(socket, Config{MaxRetries: UnlimitedRetries})
 	defer connection.Close()
 	connection.AddPeer(silentPeer)
+	connection.peers[silentPeer].rto = 5 * time.Millisecond
 
 	if err := connection.Send(silentPeer, protocol.Data{QoS: protocol.G1, MsgID: 1, Topic: "north/s1/temp"}); err != nil {
 		t.Fatal(err)
@@ -129,9 +131,9 @@ func TestUnlimitedRetriesLastUntilPeerRemoved(t *testing.T) {
 
 	buffer := make([]byte, 1500)
 	silentPeerSocket.SetReadDeadline(time.Now().Add(2 * time.Second))
-	for copies := 0; copies < 10; copies++ {
+	for copies := 0; copies < 6; copies++ {
 		if _, _, err := silentPeerSocket.ReadFrom(buffer); err != nil {
-			t.Fatalf("got %d copies, want 10: %v", copies, err)
+			t.Fatalf("got %d copies, want 6: %v", copies, err)
 		}
 	}
 	if waiting, _ := connection.Unacked(silentPeer); waiting != 1 {
@@ -170,9 +172,10 @@ func TestSendSurvivesFailedWrite(t *testing.T) {
 	socket, _ := listen(t)
 	receiverSocket, receiver := listen(t)
 	defer receiverSocket.Close()
-	connection := New(&failingWrites{PacketConn: socket, failuresLeft: 1}, Config{Window: 1, RTO: 5 * time.Millisecond, MaxRetries: 100})
+	connection := New(&failingWrites{PacketConn: socket, failuresLeft: 1}, Config{MaxRetries: 100})
 	defer connection.Close()
 	connection.AddPeer(receiver)
+	connection.peers[receiver].rto = 5 * time.Millisecond
 
 	if err := connection.Send(receiver, protocol.Data{QoS: protocol.G1, MsgID: 1, Topic: "north/s1/temp"}); err != nil {
 		t.Fatalf("Send = %v, want nil because the datagram stays pending", err)
@@ -190,9 +193,10 @@ func TestWaitForWindow(t *testing.T) {
 	socket, _ := listen(t)
 	silentPeerSocket, silentPeer := listen(t)
 	defer silentPeerSocket.Close()
-	connection := New(socket, Config{Window: 1, RTO: time.Second, MaxRetries: 3})
+	connection := New(socket, Config{MaxRetries: 3})
 	defer connection.Close()
 	connection.AddPeer(silentPeer)
+	connection.peers[silentPeer].rto = time.Second
 
 	if err := connection.WaitForWindow(silentPeer); err != nil {
 		t.Fatalf("empty window: %v", err)
@@ -202,8 +206,10 @@ func TestWaitForWindow(t *testing.T) {
 	waitResult := make(chan error, 1)
 	startWait := func() { go func() { waitResult <- connection.WaitForWindow(silentPeer) }() }
 
-	if err := connection.Send(silentPeer, publication); err != nil {
-		t.Fatal(err)
+	for range window {
+		if err := connection.Send(silentPeer, publication); err != nil {
+			t.Fatal(err)
+		}
 	}
 	startWait()
 	select {
@@ -227,6 +233,46 @@ func TestWaitForWindow(t *testing.T) {
 	}
 }
 
+func TestWindowDoesNotShrinkAfterRetransmissions(t *testing.T) {
+	socket, _ := listen(t)
+	silentPeerSocket, silentPeer := listen(t)
+	defer silentPeerSocket.Close()
+	connection := New(socket, Config{MaxRetries: UnlimitedRetries})
+	defer connection.Close()
+	connection.AddPeer(silentPeer)
+	connection.peers[silentPeer].rto = 5 * time.Millisecond
+
+	publication := protocol.Data{QoS: protocol.G1, MsgID: 1, Topic: "north/s1/temp"}
+	requireFullWindowSent := func(when string) {
+		t.Helper()
+		sendResult := make(chan error, 1)
+		go func() {
+			for range window {
+				if err := connection.Send(silentPeer, publication); err != nil {
+					sendResult <- err
+					return
+				}
+			}
+			sendResult <- nil
+		}()
+		select {
+		case err := <-sendResult:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("%s: a full window of %d datagrams did not fit", when, window)
+		}
+	}
+
+	requireFullWindowSent("first window")
+	time.Sleep(30 * time.Millisecond)
+	for seq := range uint32(window) {
+		connection.ack(silentPeer, seq)
+	}
+	requireFullWindowSent("after every datagram was retransmitted")
+}
+
 func TestDial(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -247,7 +293,7 @@ func TestDial(t *testing.T) {
 	}()
 
 	pc, _ := listen(t)
-	c := New(pc, Config{Window: 1, RTO: time.Second, MaxRetries: 3})
+	c := New(pc, Config{})
 	defer c.Close()
 	ctrl, data, err := Dial(ln.Addr().String(), protocol.RoleSubscriber, "sub1", c)
 	if err != nil {
@@ -264,5 +310,235 @@ func TestDial(t *testing.T) {
 	}
 	if !c.known(data) {
 		t.Fatal("Dial did not AddPeer the broker data address")
+	}
+}
+
+func TestUpdateRTT(t *testing.T) {
+	socket, _ := listen(t)
+	connection := New(socket, Config{MaxRetries: 3})
+	defer connection.Close()
+	peerAddress := netip.MustParseAddrPort("127.0.0.1:9999")
+	connection.AddPeer(peerAddress)
+	estimator := connection.peers[peerAddress]
+
+	if estimator.rto != time.Second {
+		t.Fatalf("rto before any sample = %v, want 1s", estimator.rto)
+	}
+
+	// First sample: srtt = 10, rttvar = 5, rto = 10 + 4*5
+	estimator.updateRTT(10 * time.Millisecond)
+	if estimator.srtt != 10*time.Millisecond || estimator.rttvar != 5*time.Millisecond || estimator.rto != 30*time.Millisecond {
+		t.Fatalf("1st sample: srtt=%v rttvar=%v rto=%v, want 10ms 5ms 30ms", estimator.srtt, estimator.rttvar, estimator.rto)
+	}
+
+	// rttvar = 3/4*5 + 1/4*|10-20| = 6.25, srtt = 7/8*10 + 1/8*20 = 11.25, rto = 11.25 + 4*6.25
+	estimator.updateRTT(20 * time.Millisecond)
+	if estimator.srtt != 11250*time.Microsecond || estimator.rttvar != 6250*time.Microsecond || estimator.rto != 36250*time.Microsecond {
+		t.Fatalf("2nd sample: srtt=%v rttvar=%v rto=%v, want 11.25ms 6.25ms 36.25ms", estimator.srtt, estimator.rttvar, estimator.rto)
+	}
+
+	testCases := []struct {
+		name    string
+		sample  time.Duration
+		wantRTO time.Duration
+	}{
+		{"tiny RTT is raised to minRTO", 100 * time.Microsecond, minRTO},
+		{"huge RTT is capped at maxRTO", 5 * time.Second, maxRTO},
+	}
+	for _, testCase := range testCases {
+		fresh := &peer{}
+		fresh.updateRTT(testCase.sample)
+		if fresh.rto != testCase.wantRTO {
+			t.Fatalf("%s: rto = %v, want %v", testCase.name, fresh.rto, testCase.wantRTO)
+		}
+	}
+
+	connection.mu.Lock()
+	estimator.pending[1] = &pending{
+		encoded:         []byte{1, 2, 3},
+		sentAt:          time.Now().Add(-50 * time.Millisecond),
+		retransmissions: 1,
+		timer:           time.AfterFunc(time.Hour, func() {}),
+	}
+	connection.mu.Unlock()
+	connection.ack(peerAddress, 1)
+
+	connection.mu.Lock()
+	defer connection.mu.Unlock()
+	if estimator.srtt != 11250*time.Microsecond || estimator.rto != 36250*time.Microsecond {
+		t.Fatalf("ACK of a retransmitted datagram changed the estimate (Karn): srtt=%v rto=%v", estimator.srtt, estimator.rto)
+	}
+}
+
+func TestTimeoutDoublesIntervalUpToMaxRTO(t *testing.T) {
+	socket, _ := listen(t)
+	silentPeerSocket, silentPeer := listen(t)
+	defer silentPeerSocket.Close()
+	connection := New(socket, Config{MaxRetries: UnlimitedRetries})
+	defer connection.Close()
+	connection.AddPeer(silentPeer)
+	destination := connection.peers[silentPeer]
+	destination.rto = 100 * time.Millisecond
+
+	if err := connection.Send(silentPeer, protocol.Data{QoS: protocol.G1, MsgID: 1, Topic: "north/s1/temp"}); err != nil {
+		t.Fatal(err)
+	}
+	connection.mu.Lock()
+	destination.pending[0].timer.Stop()
+	connection.mu.Unlock()
+
+	for _, wantInterval := range []time.Duration{200 * time.Millisecond, 400 * time.Millisecond, 800 * time.Millisecond, time.Second, time.Second} {
+		connection.timeout(silentPeer, destination, 0)
+		connection.mu.Lock()
+		gotInterval := destination.pending[0].interval
+		destination.pending[0].timer.Stop()
+		connection.mu.Unlock()
+		if gotInterval != wantInterval {
+			t.Fatalf("interval after a timeout = %v, want %v", gotInterval, wantInterval)
+		}
+	}
+}
+
+func TestFastRetransmit(t *testing.T) {
+	senderSocket, _ := listen(t)
+	receiverSocket, receiverAddress := listen(t)
+	defer receiverSocket.Close()
+	connection := New(senderSocket, Config{MaxRetries: 3})
+	defer connection.Close()
+	connection.AddPeer(receiverAddress)
+	destination := connection.peers[receiverAddress]
+	destination.updateRTT(10 * time.Millisecond)
+	destination.rto = time.Hour // only fast retransmits may resend in this test
+
+	for seq := range uint32(3) {
+		publication := protocol.Data{QoS: protocol.G1, MsgID: seq, Topic: "test/s/t", Payload: []byte{byte(seq)}}
+		if err := connection.Send(receiverAddress, publication); err != nil {
+			t.Fatal(err)
+		}
+	}
+	buffer := make([]byte, 1500)
+	for range 3 {
+		receiverSocket.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		if _, _, err := receiverSocket.ReadFrom(buffer); err != nil {
+			t.Fatal(err)
+		}
+	}
+	requireNothingResent := func(why string) {
+		t.Helper()
+		receiverSocket.SetReadDeadline(time.Now().Add(15 * time.Millisecond))
+		if _, _, err := receiverSocket.ReadFrom(buffer); err == nil {
+			t.Fatal(why)
+		}
+	}
+
+	connection.ack(receiverAddress, 0)
+	connection.ack(receiverAddress, 2)
+	requireNothingResent("seq 1 resent before lossDelay passed since its send")
+
+	connection.mu.Lock()
+	destination.pending[1].lastSent = time.Now().Add(-destination.lossDelay() - 5*time.Millisecond)
+	intervalBefore := destination.pending[1].interval
+	connection.checkFastRetransmit(destination, receiverAddress, 3)
+	intervalAfter := destination.pending[1].interval
+	connection.mu.Unlock()
+
+	receiverSocket.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	length, _, err := receiverSocket.ReadFrom(buffer)
+	if err != nil {
+		t.Fatalf("seq 1 not resent after lossDelay: %v", err)
+	}
+	event, err := protocol.DecodeEvent(buffer[:length])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, isData := event.(protocol.Data); !isData || data.Seq != 1 {
+		t.Fatalf("resent %+v, want seq 1", event)
+	}
+	if intervalAfter != intervalBefore {
+		t.Fatalf("fast retransmit changed the timer interval from %v to %v; only a timer expiry doubles it", intervalBefore, intervalAfter)
+	}
+
+	connection.mu.Lock()
+	connection.checkFastRetransmit(destination, receiverAddress, 4)
+	connection.mu.Unlock()
+	requireNothingResent("seq 1 resent again before lossDelay passed since the fast retransmit")
+}
+
+func TestSendBatch_Bundling(t *testing.T) {
+	senderSocket, senderAddr := listen(t)
+	receiverSocket, receiverAddr := listen(t)
+	defer senderSocket.Close()
+	defer receiverSocket.Close()
+
+	sender := New(senderSocket, Config{MaxRetries: 3})
+	receiver := New(receiverSocket, Config{MaxRetries: 3})
+	defer sender.Close()
+	defer receiver.Close()
+
+	sender.AddPeer(receiverAddr)
+	receiver.AddPeer(senderAddr)
+
+	delivered := make(chan protocol.Data, 10)
+	go func() { _ = sender.Serve(func(netip.AddrPort, protocol.Data) {}) }()
+	go func() { _ = receiver.Serve(func(_ netip.AddrPort, d protocol.Data) { delivered <- d }) }()
+
+	// 1. SendBatch with 0 items: does nothing
+	if err := sender.SendBatch(receiverAddr, nil); err != nil {
+		t.Fatalf("SendBatch nil: %v", err)
+	}
+
+	// 2. SendBatch with 1 item: sends single DATA
+	single := []protocol.Data{{QoS: protocol.G1, MsgID: 10, Topic: "temp", Payload: []byte("25")}}
+	if err := sender.SendBatch(receiverAddr, single); err != nil {
+		t.Fatalf("SendBatch 1 item: %v", err)
+	}
+	select {
+	case d := <-delivered:
+		if d.MsgID != 10 || d.Topic != "temp" || string(d.Payload) != "25" {
+			t.Fatalf("unexpected single delivery: %+v", d)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timeout waiting for single delivery")
+	}
+
+	// 3. SendBatch with multiple items: sends BUNDLE
+	batch := []protocol.Data{
+		{QoS: protocol.G1, MsgID: 21, Topic: "sensor/1", Payload: []byte("val1")},
+		{QoS: protocol.G2, MsgID: 22, Topic: "sensor/2", Payload: []byte("val2")},
+		{QoS: protocol.G1, MsgID: 23, Topic: "sensor/3", Payload: []byte("val3")},
+	}
+	if err := sender.SendBatch(receiverAddr, batch); err != nil {
+		t.Fatalf("SendBatch multiple: %v", err)
+	}
+
+	seen := map[uint32]protocol.Data{}
+	deadline := time.After(500 * time.Millisecond)
+	for len(seen) < len(batch) {
+		select {
+		case d := <-delivered:
+			seen[d.MsgID] = d
+		case <-deadline:
+			t.Fatalf("timeout: delivered %d of %d items", len(seen), len(batch))
+		}
+	}
+
+	for _, want := range batch {
+		got, found := seen[want.MsgID]
+		if !found {
+			t.Fatalf("missing delivery for MsgID %d", want.MsgID)
+		}
+		if got.Topic != want.Topic || !bytes.Equal(got.Payload, want.Payload) || got.QoS != want.QoS {
+			t.Errorf("got %+v, want %+v", got, want)
+		}
+	}
+
+	// Verify sender receives ACK and frees the slot
+	for deadline := time.Now().Add(500 * time.Millisecond); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if unacked, _ := sender.Unacked(receiverAddr); unacked == 0 {
+			break
+		}
+	}
+	if unacked, _ := sender.Unacked(receiverAddr); unacked != 0 {
+		t.Fatalf("unacked = %d, want 0 after bundle ACKed", unacked)
 	}
 }

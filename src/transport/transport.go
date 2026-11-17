@@ -11,15 +11,16 @@ import (
 	"cc/protocol"
 )
 
-// Config sets the reliability of a Conn.
+// Config sets the reliability parameters of a Conn.
 type Config struct {
-	Window     int           // max unacked datagrams per peer, >= 1
-	RTO        time.Duration // retransmission timeout
-	MaxRetries int           // retransmissions before giving up on a datagram, or UnlimitedRetries
+	MaxRetries int // retransmissions before giving up on a datagram, or UnlimitedRetries
 }
 
 // UnlimitedRetries keeps retransmitting a datagram until its ACK arrives or its peer is removed.
 const UnlimitedRetries = -1
+
+// window is the fixed number of unacked datagrams per peer; it does not shrink on loss, since loss here is random rather than congestion.
+const window = 8
 
 // Conn wraps the one UDP socket of a process.
 type Conn struct {
@@ -27,7 +28,6 @@ type Conn struct {
 	cfg Config
 
 	mu     sync.Mutex
-	cond   *sync.Cond // broadcast when a window slot frees, a peer goes away or c closes
 	peers  map[netip.AddrPort]*peer
 	closed bool
 }
@@ -36,13 +36,22 @@ type peer struct {
 	next    uint32
 	pending map[uint32]*pending
 	lastAck time.Time
+	cond    *sync.Cond // wakes goroutines waiting for this specific peer's window
+
+	srtt         time.Duration
+	rttvar       time.Duration
+	latestRTT    time.Duration
+	rto          time.Duration
+	hasRTTSample bool
 }
 
 type pending struct {
-	encoded  []byte
-	sentAt   time.Time // first send; retransmissions keep it
-	timeouts int
-	timer    *time.Timer
+	encoded         []byte
+	sentAt          time.Time     // first send; retransmissions keep it
+	lastSent        time.Time     // last send, retransmissions included
+	retransmissions int           // timer expiries and fast retransmits
+	interval        time.Duration // timer delay, doubled on each expiry up to maxRTO
+	timer           *time.Timer
 }
 
 func (destination *peer) stop() {
@@ -60,9 +69,7 @@ func norm(address netip.AddrPort) netip.AddrPort {
 
 // New takes over pc, the process's UDP socket; taking a PacketConn lets tests inject loss.
 func New(pc net.PacketConn, cfg Config) *Conn {
-	connection := &Conn{pc: pc, cfg: cfg, peers: map[netip.AddrPort]*peer{}}
-	connection.cond = sync.NewCond(&connection.mu)
-	return connection
+	return &Conn{pc: pc, cfg: cfg, peers: map[netip.AddrPort]*peer{}}
 }
 
 // LocalPort returns the UDP port announced in HELLO.
@@ -76,8 +83,8 @@ func (connection *Conn) Close() error {
 	connection.closed = true
 	for _, destination := range connection.peers {
 		destination.stop()
+		destination.cond.Broadcast()
 	}
-	connection.cond.Broadcast()
 	connection.mu.Unlock()
 	return connection.pc.Close()
 }
@@ -88,7 +95,11 @@ func (connection *Conn) AddPeer(address netip.AddrPort) {
 	defer connection.mu.Unlock()
 	address = norm(address)
 	if connection.peers[address] == nil {
-		connection.peers[address] = &peer{pending: map[uint32]*pending{}}
+		connection.peers[address] = &peer{
+			pending: map[uint32]*pending{},
+			cond:    sync.NewCond(&connection.mu),
+			rto:     initialRTO,
+		}
 	}
 }
 
@@ -101,7 +112,7 @@ func (connection *Conn) RemovePeer(address netip.AddrPort) {
 	if removed := connection.peers[address]; removed != nil {
 		removed.stop()
 		delete(connection.peers, address)
-		connection.cond.Broadcast()
+		removed.cond.Broadcast()
 	}
 }
 
@@ -115,10 +126,10 @@ func (connection *Conn) waitForSlot(to netip.AddrPort) (*peer, error) {
 		if destination == nil {
 			return nil, fmt.Errorf("transport: unknown peer %v", to)
 		}
-		if len(destination.pending) < connection.cfg.Window {
+		if len(destination.pending) < window {
 			return destination, nil
 		}
-		connection.cond.Wait()
+		destination.cond.Wait()
 	}
 }
 
@@ -130,9 +141,9 @@ func (connection *Conn) WaitForWindow(address netip.AddrPort) error {
 	return err
 }
 
-// Send sets publication.Seq to the next seq for to, blocks while to already has Window
+// Send sets publication.Seq to the next seq for to, blocks while to already has window
 // unacked datagrams, sends and returns. The datagram is resent with the same
-// seq every RTO until its ACK arrives, its peer is removed or MaxRetries
+// seq, waiting the peer's RTO and then double each time, until its ACK arrives, its peer is removed or MaxRetries
 // retransmissions time out; then it is dropped from pending (it no longer
 // counts in Unacked). A failed write is retried the same way, so it is not an error.
 func (connection *Conn) Send(to netip.AddrPort, publication protocol.Data) error {
@@ -150,10 +161,46 @@ func (connection *Conn) Send(to netip.AddrPort, publication protocol.Data) error
 	}
 	destination.next++
 	seq := publication.Seq
-	waitingDatagram := &pending{encoded: encoded, sentAt: time.Now()}
-	waitingDatagram.timer = time.AfterFunc(connection.cfg.RTO, func() { connection.timeout(to, destination, seq) })
+	now := time.Now()
+	waitingDatagram := &pending{encoded: encoded, sentAt: now, lastSent: now, interval: destination.rto}
+	waitingDatagram.timer = time.AfterFunc(waitingDatagram.interval, func() { connection.timeout(to, destination, seq) })
 	destination.pending[seq] = waitingDatagram
 	// A failed write stays pending: the retransmission timer retries it.
+	connection.pc.WriteTo(encoded, net.UDPAddrFromAddrPort(to))
+	return nil
+}
+
+// SendBatch sends multiple publications to 'to'. If len(batch) == 1, it sends a single DATA datagram.
+// If len(batch) > 1, it bundles them into a single BUNDLE datagram with a single Seq.
+func (connection *Conn) SendBatch(to netip.AddrPort, batch []protocol.Data) error {
+	if len(batch) == 0 {
+		return nil
+	}
+	if len(batch) == 1 {
+		return connection.Send(to, batch[0])
+	}
+
+	to = norm(to)
+	connection.mu.Lock()
+	defer connection.mu.Unlock()
+	destination, err := connection.waitForSlot(to)
+	if err != nil {
+		return err
+	}
+	seq := destination.next
+	bundle := protocol.Bundle{
+		Seq:   seq,
+		Items: batch,
+	}
+	encoded, err := bundle.Encode()
+	if err != nil {
+		return err
+	}
+	destination.next++
+	now := time.Now()
+	waitingDatagram := &pending{encoded: encoded, sentAt: now, lastSent: now, interval: destination.rto}
+	waitingDatagram.timer = time.AfterFunc(waitingDatagram.interval, func() { connection.timeout(to, destination, seq) })
+	destination.pending[seq] = waitingDatagram
 	connection.pc.WriteTo(encoded, net.UDPAddrFromAddrPort(to))
 	return nil
 }
@@ -165,14 +212,16 @@ func (connection *Conn) timeout(to netip.AddrPort, destination *peer, seq uint32
 	if waitingDatagram == nil { // acked, peer removed or conn closed meanwhile
 		return
 	}
-	waitingDatagram.timeouts++
-	if connection.cfg.MaxRetries != UnlimitedRetries && waitingDatagram.timeouts > connection.cfg.MaxRetries {
+	waitingDatagram.retransmissions++
+	if connection.cfg.MaxRetries != UnlimitedRetries && waitingDatagram.retransmissions > connection.cfg.MaxRetries {
 		delete(destination.pending, seq)
-		connection.cond.Broadcast()
+		destination.cond.Signal()
 		return
 	}
+	waitingDatagram.lastSent = time.Now()
 	connection.pc.WriteTo(waitingDatagram.encoded, net.UDPAddrFromAddrPort(to)) // on error the next timeout retries
-	waitingDatagram.timer.Reset(connection.cfg.RTO)
+	waitingDatagram.interval = min(2*waitingDatagram.interval, maxRTO)
+	waitingDatagram.timer.Reset(waitingDatagram.interval)
 }
 
 // Unacked returns how many datagrams to address wait for an ACK and when that
@@ -207,9 +256,14 @@ func (connection *Conn) ack(from netip.AddrPort, seq uint32) {
 	sender.lastAck = time.Now()
 	if acked := sender.pending[seq]; acked != nil {
 		acked.timer.Stop()
+		// Karn: the ACK of a retransmitted datagram is ambiguous, so it gives no sample
+		if acked.retransmissions == 0 {
+			sender.updateRTT(time.Since(acked.sentAt))
+		}
 		delete(sender.pending, seq)
-		connection.cond.Broadcast()
+		sender.cond.Signal()
 	}
+	connection.checkFastRetransmit(sender, from, seq)
 }
 
 func (connection *Conn) known(address netip.AddrPort) bool {
@@ -250,6 +304,14 @@ func (connection *Conn) Serve(deliver func(from netip.AddrPort, publication prot
 			}
 			connection.pc.WriteTo(protocol.Ack{Seq: event.Seq}.Encode(), source) // a lost ACK is retransmitted by the sender
 			deliver(from, event)
+		case protocol.Bundle:
+			if !connection.known(from) {
+				continue
+			}
+			connection.pc.WriteTo(protocol.Ack{Seq: event.Seq}.Encode(), source)
+			for _, item := range event.Items {
+				deliver(from, item)
+			}
 		}
 	}
 }

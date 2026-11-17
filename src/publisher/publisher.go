@@ -15,13 +15,13 @@ import (
 )
 
 const (
-	retransmissionTimeout    = 200 * time.Millisecond
 	confirmationPollInterval = 20 * time.Millisecond
 )
 
 // eventSender is the part of transport.Conn this package uses, so tests can fake it.
 type eventSender interface {
 	Send(peer netip.AddrPort, data protocol.Data) error
+	SendBatch(peer netip.AddrPort, batch []protocol.Data) error
 	Unacked(peer netip.AddrPort) (int, time.Time)
 }
 
@@ -31,6 +31,95 @@ type flowPublisher struct {
 	brokerData     netip.AddrPort
 	publicationLog *common.Log
 	lastMsgID      atomic.Uint32
+	outbox         *publisherOutbox
+}
+
+// publisherOutbox is an unbounded thread-safe FIFO queue for outgoing publications.
+type publisherOutbox struct {
+	mu           sync.Mutex
+	items        []protocol.Data
+	queueChanged *sync.Cond
+	closed       bool
+	err          error
+}
+
+func newPublisherOutbox() *publisherOutbox {
+	o := &publisherOutbox{}
+	o.queueChanged = sync.NewCond(&o.mu)
+	return o
+}
+
+func (o *publisherOutbox) Enqueue(data protocol.Data) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.err != nil {
+		return o.err
+	}
+	if o.closed {
+		return errors.New("outbox closed")
+	}
+	o.items = append(o.items, data)
+	o.queueChanged.Signal()
+	return nil
+}
+
+func (o *publisherOutbox) DequeueBatch(maxBytes int) ([]protocol.Data, bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	for len(o.items) == 0 && !o.closed && o.err == nil {
+		o.queueChanged.Wait()
+	}
+	if o.err != nil {
+		return nil, false
+	}
+	if len(o.items) == 0 && o.closed {
+		return nil, false
+	}
+
+	totalBytes := 7 // bundle header length
+	var count int
+	for _, item := range o.items {
+		itemBytes := 8 + len(item.Topic) + len(item.Payload)
+		if count > 0 && totalBytes+itemBytes > maxBytes {
+			break
+		}
+		totalBytes += itemBytes
+		count++
+	}
+
+	batch := make([]protocol.Data, count)
+	for i := 0; i < count; i++ {
+		batch[i] = o.items[i]
+		o.items[i] = protocol.Data{} // clear reference for GC
+	}
+	o.items = o.items[count:]
+	return batch, true
+}
+
+func (o *publisherOutbox) Close() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if !o.closed {
+		o.closed = true
+		o.queueChanged.Broadcast()
+	}
+}
+
+func (o *publisherOutbox) SetError(err error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.err == nil {
+		o.err = err
+		o.items = nil
+		o.queueChanged.Broadcast()
+	}
+}
+
+func (o *publisherOutbox) Err() error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.err
 }
 
 // Run opens a session with the broker, publishes every flow and waits for the confirmations.
@@ -51,11 +140,9 @@ func Run(id, configPath string) error {
 		return err
 	}
 
-	// Retries last as long as drain, the time the assignment gives to retransmit
+	// Retransmissions run autonomously until ACK arrives or drain deadline passes
 	connection := transport.New(socket, transport.Config{
-		Window:     1,
-		RTO:        retransmissionTimeout,
-		MaxRetries: int(config.Drain / retransmissionTimeout),
+		MaxRetries: transport.UnlimitedRetries,
 	})
 	defer connection.Close()
 
@@ -88,10 +175,7 @@ func Run(id, configPath string) error {
 
 // publishAndConfirm publishes every flow and waits for the confirmations; a failed event read loop outranks any other error, since it is the cause.
 func (flows *flowPublisher) publishAndConfirm(config common.Config, serveFailure <-chan error) error {
-	publishError := flows.publishAll(config.Publish)
-	if publishError == nil {
-		waitForConfirmation(flows.sender, flows.brokerData, config.Drain)
-	}
+	publishError := flows.publishAll(config.Publish, config.Drain)
 
 	select {
 	case err := <-serveFailure:
@@ -101,8 +185,17 @@ func (flows *flowPublisher) publishAndConfirm(config common.Config, serveFailure
 	}
 }
 
-// publishAll runs every flow at the same time and returns once all have finished.
-func (flows *flowPublisher) publishAll(configuredFlows []common.Flow) error {
+// publishAll runs every flow at the same time, then waits at most drain from the last publication for the queued ones to be sent and confirmed.
+// A silent broker keeps the dispatcher blocked on a full window, so it is not awaited past drain; closing the transport unblocks it.
+func (flows *flowPublisher) publishAll(configuredFlows []common.Flow, drain time.Duration) error {
+	outbox := newPublisherOutbox()
+	flows.outbox = outbox
+
+	dispatcherDone := make(chan error, 1)
+	go func() {
+		dispatcherDone <- flows.runDispatcher(outbox)
+	}()
+
 	flowErrors := make([]error, len(configuredFlows))
 
 	var running sync.WaitGroup
@@ -113,7 +206,45 @@ func (flows *flowPublisher) publishAll(configuredFlows []common.Flow) error {
 	}
 	running.Wait()
 
-	return errors.Join(flowErrors...)
+	outbox.Close()
+	drainDeadline := time.Now().Add(drain)
+
+	var dispatchErr error
+	select {
+	case dispatchErr = <-dispatcherDone:
+	case <-time.After(drain):
+	}
+
+	var allErrors []error
+	for _, err := range flowErrors {
+		if err != nil {
+			allErrors = append(allErrors, err)
+		}
+	}
+	if len(allErrors) == 0 && dispatchErr != nil {
+		allErrors = append(allErrors, dispatchErr)
+	}
+	if len(allErrors) > 0 {
+		return errors.Join(allErrors...)
+	}
+
+	waitForConfirmation(flows.sender, flows.brokerData, time.Until(drainDeadline))
+	return nil
+}
+
+// runDispatcher drains publications from outbox in opportunistic batches and sends them via transport.
+func (flows *flowPublisher) runDispatcher(outbox *publisherOutbox) error {
+	for {
+		batch, ok := outbox.DequeueBatch(1350)
+		if !ok {
+			return nil
+		}
+		err := flows.sender.SendBatch(flows.brokerData, batch)
+		if err != nil {
+			outbox.SetError(err)
+			return err
+		}
+	}
 }
 
 // publishFlow publishes count messages of one flow, one every 1/rate seconds.
@@ -132,15 +263,22 @@ func (flows *flowPublisher) publishFlow(flow common.Flow) error {
 	return nil
 }
 
-// publish logs one message and hands it to transport, which retransmits it until confirmed.
+// publish logs one message before queueing it, so the log line exists before any copy can reach a subscriber.
 func (flows *flowPublisher) publish(flow common.Flow) error {
+	if flows.outbox == nil {
+		flows.outbox = newPublisherOutbox()
+	}
+	if err := flows.outbox.Err(); err != nil {
+		return err
+	}
+
 	msgID := flows.lastMsgID.Add(1)
 
 	if err := flows.publicationLog.Write(flow.Topic, msgID); err != nil {
 		return err
 	}
 
-	return flows.sender.Send(flows.brokerData, protocol.Data{
+	return flows.outbox.Enqueue(protocol.Data{
 		QoS:     flow.QoS,
 		MsgID:   msgID,
 		Topic:   flow.Topic,

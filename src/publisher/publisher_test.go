@@ -20,25 +20,49 @@ var testBrokerData = netip.MustParseAddrPort("127.0.0.1:7311")
 
 // fakeSender records sent datagrams, fails from failFromSend on, and reports pendingCounts in turn.
 type fakeSender struct {
-	mutex         sync.Mutex
-	sent          []protocol.Data
-	failFromSend  int
-	pendingCounts []int
+	mutex            sync.Mutex
+	sent             []protocol.Data
+	batches          [][]protocol.Data
+	failFromSend     int
+	pendingCounts    []int
+	holdSend         chan struct{} // when non-nil, SendBatch blocks until closed
+	logPath          string        // when set, SendBatch records in sentBeforeLogged every item not yet in this log
+	sentBeforeLogged []string
 }
 
 func (sender *fakeSender) Send(peer netip.AddrPort, data protocol.Data) error {
+	return sender.SendBatch(peer, []protocol.Data{data})
+}
+
+func (sender *fakeSender) SendBatch(peer netip.AddrPort, batch []protocol.Data) error {
+	if sender.holdSend != nil {
+		<-sender.holdSend
+	}
 	sender.mutex.Lock()
 	defer sender.mutex.Unlock()
-	if sender.failFromSend > 0 && len(sender.sent)+1 >= sender.failFromSend {
+	if sender.logPath != "" {
+		contents, _ := os.ReadFile(sender.logPath)
+		for _, data := range batch {
+			publication := " " + data.Topic + " " + strconv.Itoa(int(data.MsgID)) + "\n"
+			if !strings.Contains(string(contents), publication) {
+				sender.sentBeforeLogged = append(sender.sentBeforeLogged, strings.TrimSpace(publication))
+			}
+		}
+	}
+	if sender.failFromSend > 0 && len(sender.sent)+len(batch) >= sender.failFromSend {
 		return errors.New("send failed")
 	}
-	sender.sent = append(sender.sent, data)
+	sender.sent = append(sender.sent, batch...)
+	sender.batches = append(sender.batches, append([]protocol.Data(nil), batch...))
 	return nil
 }
 
 func (sender *fakeSender) Unacked(peer netip.AddrPort) (int, time.Time) {
 	sender.mutex.Lock()
 	defer sender.mutex.Unlock()
+	if len(sender.pendingCounts) == 0 {
+		return 0, time.Time{}
+	}
 	pending := sender.pendingCounts[0]
 	if len(sender.pendingCounts) > 1 {
 		sender.pendingCounts = sender.pendingCounts[1:]
@@ -74,7 +98,7 @@ func loggedPublications(t *testing.T, path string) []string {
 
 func TestPublishAndConfirmReportsReadLoopFailure(t *testing.T) {
 	readFailure := errors.New("read failed")
-	config := common.Config{Drain: 5 * time.Millisecond}
+	config := common.Config{Drain: 200 * time.Millisecond}
 
 	testCases := []struct {
 		name         string
@@ -110,20 +134,51 @@ func TestPublishAndConfirmReportsReadLoopFailure(t *testing.T) {
 	}
 }
 
+func TestPublishAndConfirmStopsAtDrainWhenBrokerIsSilent(t *testing.T) {
+	hold := make(chan struct{})
+	t.Cleanup(func() { close(hold) })
+	sender := &fakeSender{holdSend: hold, pendingCounts: []int{1}}
+	flows, _ := newTestPublisher(t, sender)
+	config := common.Config{
+		Drain:   100 * time.Millisecond,
+		Publish: []common.Flow{{Topic: "north/station7/temperature", QoS: protocol.G1, Count: 5, Rate: 1000}},
+	}
+
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() { done <- flows.publishAndConfirm(config, make(chan error)) }()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(start); elapsed < config.Drain {
+			t.Fatalf("returned after %v, before drain", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("publisher still waiting 2 s after a 100 ms drain, with the broker silent")
+	}
+}
+
 func TestPublishAllSendsAndLogsEveryMessageOnce(t *testing.T) {
 	sender := &fakeSender{}
 	flows, path := newTestPublisher(t, sender)
+	sender.logPath = path
 
 	err := flows.publishAll([]common.Flow{
 		{Topic: "north/station7/temperature", QoS: protocol.G1, Count: 30, Rate: 2000},
 		{Topic: "north/station7/humidity", QoS: protocol.G2, Count: 20, Rate: 2000},
-	})
+	}, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	if len(sender.sent) != 50 {
 		t.Fatalf("expected 50 datagrams, got %d", len(sender.sent))
+	}
+	if len(sender.sentBeforeLogged) > 0 {
+		t.Fatalf("sent before being logged: %v", sender.sentBeforeLogged)
 	}
 
 	var msgIDs []uint32
@@ -167,7 +222,7 @@ func TestPublishAllKeepsRateAndRunsFlowsInParallel(t *testing.T) {
 	err := flows.publishAll([]common.Flow{
 		{Topic: "north/station7/temperature", QoS: protocol.G1, Count: 6, Rate: 50},
 		{Topic: "north/station7/humidity", QoS: protocol.G1, Count: 6, Rate: 50},
-	})
+	}, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,24 +236,25 @@ func TestPublishAllKeepsRateAndRunsFlowsInParallel(t *testing.T) {
 	}
 }
 
-func TestPublishFlowStopsAtSendFailureWithMessageLogged(t *testing.T) {
+func TestPublishFlowStopsAtSendFailure(t *testing.T) {
 	sender := &fakeSender{failFromSend: 3}
 	flows, path := newTestPublisher(t, sender)
 
 	err := flows.publishAll([]common.Flow{
-		{Topic: "north/station7/temperature", QoS: protocol.G1, Count: 10, Rate: 2000},
-	})
+		{Topic: "north/station7/temperature", QoS: protocol.G1, Count: 1000, Rate: 2000},
+	}, time.Second)
 	if err == nil {
 		t.Fatal("expected the send error")
 	}
 
-	expected := []string{
-		"north/station7/temperature 1",
-		"north/station7/temperature 2",
-		"north/station7/temperature 3",
+	logged := loggedPublications(t, path)
+	for _, data := range sender.sent {
+		if publication := data.Topic + " " + strconv.Itoa(int(data.MsgID)); !slices.Contains(logged, publication) {
+			t.Fatalf("%s was sent but not logged; log: %v", publication, logged)
+		}
 	}
-	if logged := loggedPublications(t, path); !slices.Equal(logged, expected) {
-		t.Fatalf("expected %v, got %v", expected, logged)
+	if len(logged) >= 1000 {
+		t.Fatalf("flow did not stop on send failure, logged %d messages", len(logged))
 	}
 }
 
@@ -226,5 +282,54 @@ func TestWaitForConfirmation(t *testing.T) {
 				t.Fatalf("took %v, expected between %v and %v", elapsed, test.minimum, test.maximum)
 			}
 		})
+	}
+}
+
+// TestPublisher_BundlesOpportunistically proves that when multiple flows enqueue publications
+// while a previous transmission is held (simulating window congestion), they are bundled together.
+func TestPublisher_BundlesOpportunistically(t *testing.T) {
+	hold := make(chan struct{})
+	sender := &fakeSender{holdSend: hold}
+	flows, _ := newTestPublisher(t, sender)
+
+	published := make(chan error, 1)
+	go func() {
+		// Run 3 flows in parallel with 1 message each
+		published <- flows.publishAll([]common.Flow{
+			{Topic: "flow/1", QoS: protocol.G1, Count: 1, Rate: 1000},
+			{Topic: "flow/2", QoS: protocol.G1, Count: 1, Rate: 1000},
+			{Topic: "flow/3", QoS: protocol.G1, Count: 1, Rate: 1000},
+		}, time.Second)
+	}()
+
+	// Wait briefly for flows to enqueue their publications while held
+	time.Sleep(20 * time.Millisecond)
+
+	// Release hold
+	close(hold)
+
+	select {
+	case err := <-published:
+		if err != nil {
+			t.Fatalf("publishAll failed: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("publishAll timed out")
+	}
+
+	if len(sender.sent) != 3 {
+		t.Fatalf("expected 3 items sent, got %d", len(sender.sent))
+	}
+
+	// At least one batch must contain > 1 items (bundled!)
+	bundled := false
+	for _, b := range sender.batches {
+		if len(b) > 1 {
+			bundled = true
+			break
+		}
+	}
+	if !bundled {
+		t.Fatalf("expected opportunistic bundling into batches of > 1 item, but got batches: %+v", sender.batches)
 	}
 }

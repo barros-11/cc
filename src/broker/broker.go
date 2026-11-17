@@ -19,6 +19,7 @@ type EventTransport interface {
 	RemovePeer(peer netip.AddrPort)
 	WaitForWindow(peer netip.AddrPort) error
 	Send(peer netip.AddrPort, data protocol.Data) error
+	SendBatch(peer netip.AddrPort, batch []protocol.Data) error
 	Unacked(peer netip.AddrPort) (int, time.Time)
 	Close() error
 }
@@ -64,8 +65,6 @@ func Run(id, configPath string) error {
 	}
 
 	connection := transport.New(udpConn, transport.Config{
-		Window:     1,
-		RTO:        200 * time.Millisecond,
 		MaxRetries: transport.UnlimitedRetries,
 	})
 	broker.transport = connection
@@ -172,11 +171,19 @@ func (broker *Broker) SubscriberSender(subscriber *SubscriberSession) {
 			return
 		}
 
-		if _, subscribed := broker.trie.Match(publication.Topic, publication.QoS)[subscriber]; !subscribed {
+		batch := subscriber.DrainQueue(publication, 1350)
+
+		var active []protocol.Data
+		for _, item := range batch {
+			if broker.trie.IsSubscribed(subscriber, item.Topic) {
+				active = append(active, item)
+			}
+		}
+		if len(active) == 0 {
 			continue
 		}
 
-		if err := broker.transport.Send(subscriber.dataAddr, publication); err != nil {
+		if err := broker.transport.SendBatch(subscriber.dataAddr, active); err != nil {
 			return
 		}
 	}
