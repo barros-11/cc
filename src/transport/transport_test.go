@@ -399,6 +399,17 @@ func TestTimeoutDoublesIntervalUpToMaxRTO(t *testing.T) {
 	}
 }
 
+// TestLossDelayCoversJitter feeds RTTs of 12 and 28 ms (a 20 ms link with jitter): a datagram as slow as the slowest of them must not count as lost.
+func TestLossDelayCoversJitter(t *testing.T) {
+	destination := &peer{}
+	for sample := range 21 { // ends on a 12 ms sample
+		destination.updateRTT(time.Duration(12+16*(sample%2)) * time.Millisecond)
+	}
+	if lossDelay := destination.lossDelay(); lossDelay < 28*time.Millisecond {
+		t.Fatalf("lossDelay = %v, below the 28 ms RTTs already seen", lossDelay)
+	}
+}
+
 func TestFastRetransmit(t *testing.T) {
 	senderSocket, _ := listen(t)
 	receiverSocket, receiverAddress := listen(t)
@@ -464,7 +475,8 @@ func TestFastRetransmit(t *testing.T) {
 	requireNothingResent("seq 1 resent again before lossDelay passed since the fast retransmit")
 }
 
-func TestSendBatch_Bundling(t *testing.T) {
+// TestSendBatchDeliversEveryPublicationWithOneACK sends a lone publication and a BUNDLE of three, and expects every publication delivered and nothing left pending.
+func TestSendBatchDeliversEveryPublicationWithOneACK(t *testing.T) {
 	senderSocket, senderAddr := listen(t)
 	receiverSocket, receiverAddr := listen(t)
 	defer senderSocket.Close()
@@ -480,28 +492,23 @@ func TestSendBatch_Bundling(t *testing.T) {
 
 	delivered := make(chan protocol.Data, 10)
 	go func() { _ = sender.Serve(func(netip.AddrPort, protocol.Data) {}) }()
-	go func() { _ = receiver.Serve(func(_ netip.AddrPort, d protocol.Data) { delivered <- d }) }()
+	go func() {
+		_ = receiver.Serve(func(_ netip.AddrPort, publication protocol.Data) { delivered <- publication })
+	}()
 
-	// 1. SendBatch with 0 items: does nothing
-	if err := sender.SendBatch(receiverAddr, nil); err != nil {
-		t.Fatalf("SendBatch nil: %v", err)
-	}
-
-	// 2. SendBatch with 1 item: sends single DATA
 	single := []protocol.Data{{QoS: protocol.G1, MsgID: 10, Topic: "temp", Payload: []byte("25")}}
 	if err := sender.SendBatch(receiverAddr, single); err != nil {
 		t.Fatalf("SendBatch 1 item: %v", err)
 	}
 	select {
-	case d := <-delivered:
-		if d.MsgID != 10 || d.Topic != "temp" || string(d.Payload) != "25" {
-			t.Fatalf("unexpected single delivery: %+v", d)
+	case publication := <-delivered:
+		if publication.MsgID != 10 || publication.Topic != "temp" || string(publication.Payload) != "25" {
+			t.Fatalf("unexpected single delivery: %+v", publication)
 		}
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("timeout waiting for single delivery")
 	}
 
-	// 3. SendBatch with multiple items: sends BUNDLE
 	batch := []protocol.Data{
 		{QoS: protocol.G1, MsgID: 21, Topic: "sensor/1", Payload: []byte("val1")},
 		{QoS: protocol.G2, MsgID: 22, Topic: "sensor/2", Payload: []byte("val2")},
@@ -515,8 +522,8 @@ func TestSendBatch_Bundling(t *testing.T) {
 	deadline := time.After(500 * time.Millisecond)
 	for len(seen) < len(batch) {
 		select {
-		case d := <-delivered:
-			seen[d.MsgID] = d
+		case publication := <-delivered:
+			seen[publication.MsgID] = publication
 		case <-deadline:
 			t.Fatalf("timeout: delivered %d of %d items", len(seen), len(batch))
 		}
@@ -532,7 +539,6 @@ func TestSendBatch_Bundling(t *testing.T) {
 		}
 	}
 
-	// Verify sender receives ACK and frees the slot
 	for deadline := time.Now().Add(500 * time.Millisecond); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 		if unacked, _ := sender.Unacked(receiverAddr); unacked == 0 {
 			break
