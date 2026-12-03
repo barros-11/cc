@@ -3,7 +3,7 @@
 #
 #   test/run_scenario.sh <scenario>... | all
 #
-# Deletes bin/, starts every role together through run.sh, stops a subscriber if the
+# Deletes bin/, starts every role together through run.sh, stops a role if the
 # scenario asks for it, waits for everyone to finish and checks the results.
 # Output goes to /tmp/cc-tp2-test/<scenario>/, or to $CC_TEST_OUT if it is set.
 set -uo pipefail
@@ -11,7 +11,11 @@ set -uo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 scenarios_dir="$repo/test/scenarios"
 out_root="${CC_TEST_OUT:-/tmp/cc-tp2-test}"
-all_scenarios=(first-publication burst loss short-freeze long-freeze fan-out overlapping-filters independence g2-loss)
+all_scenarios=(
+	first-publication burst loss short-freeze long-freeze fan-out overlapping-filters independence g2-loss
+	multi-broker-line multi-broker-burst multi-broker-freeze multi-broker-late-join multi-broker-unsubscribe
+	broker-short-freeze broker-long-freeze
+)
 
 now_ms() { date +%s%3N; }
 
@@ -34,6 +38,8 @@ role_kind() {
 
 # subscription_args SUB_CONF PUB_CONF: the --filter and --g2 options for check_logs.sh, one per line.
 # A topic is G2 when the flow is qos=2 and so is the strongest filter of the subscriber that matches it.
+# Scenarios time their at actions before publishing starts, so an at subscribe counts as a filter from the
+# start and an at unsubscribe as one never held; at entries are applied in file order.
 subscription_args() {
 	awk '
 		function matches(filter, topic) {
@@ -51,9 +57,18 @@ subscription_args() {
 			qos = 0
 			for (i = 2; i <= words; i++) if (word[i] ~ /^qos=/) qos = substr(word[i], 5) + 0
 		}
-		FILENAME == ARGV[1] && key == "subscribe" { filterQoS[word[1]] = qos; print "--filter"; print word[1] }
+		FILENAME == ARGV[1] && key == "subscribe" { filterQoS[word[1]] = qos }
+		FILENAME == ARGV[1] && key == "at" && word[2] ~ /^subscribe=/ {
+			sub(/^subscribe=/, "", word[2])
+			filterQoS[word[2]] = qos
+		}
+		FILENAME == ARGV[1] && key == "at" && word[2] ~ /^unsubscribe=/ {
+			sub(/^unsubscribe=/, "", word[2])
+			delete filterQoS[word[2]]
+		}
 		FILENAME == ARGV[2] && key == "publish" { flowQoS[word[1]] = qos }
 		END {
+			for (filter in filterQoS) { print "--filter"; print filter }
 			for (topic in flowQoS) {
 				strongest = 0
 				for (filter in filterQoS) if (matches(filter, topic) && filterQoS[filter] > strongest) strongest = filterQoS[filter]
@@ -70,8 +85,10 @@ run_one() {
 		echo "unknown scenario: $name" >&2
 		return 2
 	fi
-	local description="" freeze_subscriber="sub1" freeze_after_lines="" freeze_seconds="" max_delay_ms="" no_duplicates=""
+	local description="" freeze_role="sub1" freeze_trigger="" freeze_after_lines="" freeze_seconds="" max_delay_ms="" no_duplicates=""
 	source "$scenario_dir/scenario.env"
+	# A broker writes no log, so freezing one needs another role's log to count lines
+	[ -n "$freeze_trigger" ] || freeze_trigger=$freeze_role
 
 	local out="$out_root/$name"
 	rm -rf "$out"
@@ -81,21 +98,27 @@ run_one() {
 		echo "    lo: $(tc qdisc show dev lo | grep netem)"
 	fi
 
-	local subscribers=() file
-	for file in "$scenario_dir"/sub*.conf; do
-		subscribers+=("$(basename "$file" .conf)")
+	local brokers=() publishers=() subscribers=() file
+	for file in "$scenario_dir"/broker*.conf; do
+		[ -f "$file" ] && brokers+=("$(basename "$file" .conf)")
 	done
-	local roles=(broker1 pub1 "${subscribers[@]}")
+	for file in "$scenario_dir"/pub*.conf; do
+		[ -f "$file" ] && publishers+=("$(basename "$file" .conf)")
+	done
+	for file in "$scenario_dir"/sub*.conf; do
+		[ -f "$file" ] && subscribers+=("$(basename "$file" .conf)")
+	done
+	local roles=("${brokers[@]}" "${publishers[@]}" "${subscribers[@]}")
 
 	# The configs have CORE addresses, so we use copies pointing to 127.0.0.1 and logging to $out
 	local role
 	for role in "${roles[@]}"; do
-		sed -e 's/10\.0\.3\.20/127.0.0.1/g' -e "s|/tmp/tp2/|$out/|" "$scenario_dir/$role.conf" >"$out/$role.conf"
+		sed -E -e 's/10\.[0-9]+\.[0-9]+\.[0-9]+/127.0.0.1/g' -e "s|/tmp/tp2/|$out/|" "$scenario_dir/$role.conf" >"$out/$role.conf"
 	done
 	local evict_after_ms longest_ms=0
 	local -A duration_ms
-	evict_after_ms=$(seconds_ms "$out/broker1.conf" evict_after)
-	for role in broker1 "${subscribers[@]}"; do
+	evict_after_ms=$(seconds_ms "$out/${brokers[0]}.conf" evict_after)
+	for role in "${brokers[@]}" "${subscribers[@]}"; do
 		duration_ms[$role]=$(seconds_ms "$out/$role.conf" duration)
 		[ "${duration_ms[$role]}" -le "$longest_ms" ] || longest_ms=${duration_ms[$role]}
 	done
@@ -110,20 +133,20 @@ run_one() {
 		pid[$role]=$!
 	done
 
-	# run.sh uses exec, so once the subscriber is logging its pid is the subscriber itself
+	# run.sh uses exec right after the build, so once a role is logging the frozen role's pid is its binary
 	local freezer=""
 	if [ -n "$freeze_seconds" ]; then
 		(
-			frozen_log="$out/$freeze_subscriber.log"
+			trigger_log="$out/$freeze_trigger.log"
 			give_up=$(($(now_ms) + 60000))
-			until [ -f "$frozen_log" ] && [ "$(wc -l <"$frozen_log")" -ge "$freeze_after_lines" ]; do
+			until [ -f "$trigger_log" ] && [ "$(wc -l <"$trigger_log")" -ge "$freeze_after_lines" ]; do
 				[ "$(now_ms)" -lt "$give_up" ] || exit 0
 				sleep 0.05
 			done
 			now_ms >"$out/freeze_start_ms"
-			kill -STOP "${pid[$freeze_subscriber]}"
+			kill -STOP "${pid[$freeze_role]}"
 			sleep "$freeze_seconds"
-			kill -CONT "${pid[$freeze_subscriber]}"
+			kill -CONT "${pid[$freeze_role]}"
 		) &
 		freezer=$!
 	fi
@@ -174,14 +197,14 @@ run_one() {
 	done
 
 	if [ -n "$freeze_seconds" ] && [ ! -f "$out/freeze_start_ms" ]; then
-		failures+=("$freeze_subscriber never logged $freeze_after_lines lines, so it was never stopped")
+		failures+=("$freeze_trigger never logged $freeze_after_lines lines, so $freeze_role was never stopped")
 	fi
 
 	local subscriber check_args check_status
 	for subscriber in "${subscribers[@]}"; do
 		mapfile -t check_args < <(subscription_args "$out/$subscriber.conf" "$out/pub1.conf")
 		[ -z "$no_duplicates" ] || check_args+=(--no-duplicates)
-		if [ -n "$freeze_seconds" ] && [ "$subscriber" = "$freeze_subscriber" ]; then
+		if [ -n "$freeze_seconds" ] && [ "$subscriber" = "$freeze_role" ]; then
 			if [ -f "$out/freeze_start_ms" ] && [ $((freeze_seconds * 1000)) -gt "$evict_after_ms" ]; then
 				# It should be evicted about evict_after after the freeze; we give it one extra second
 				check_args+=(--cutoff $(($(cat "$out/freeze_start_ms") + evict_after_ms + 1000)))
