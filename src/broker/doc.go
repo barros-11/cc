@@ -54,5 +54,5 @@
 package broker
 
 // TODO(report): justify the topic trie over scanning each subscriber's filters
-// TODO(test): two subscribers, SIGSTOP one: the other keeps receiving; the stopped one is evicted after evict_after (TCP FIN in the capture)
-// TODO(test): unsubscribe mid-run: capture shows no new DATA for that filter after the UNSUBSCRIBE segment
+// TODO(test): capture of the independence scenario: the broker closes the stopped subscriber's session (TCP FIN) after evict_after
+// TODO(test): capture of the multi-broker-unsubscribe scenario: no new DATA for that filter after the UNSUBSCRIBE segment
