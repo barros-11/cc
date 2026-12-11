@@ -103,7 +103,7 @@ func TestWriteSummarySeparatesResultsFromFailures(t *testing.T) {
 	records := []runRecord{
 		{loss: "0", scenario: "fan-out", result: scenarioResult{passed: true}},
 		{loss: "30", scenario: "g2-loss", result: scenarioResult{detailsPath: "/out/g2-loss/details.txt",
-			failures: []string{"sub1: publications are missing", "sub2 exited with 1 (137 means it was killed)"}}},
+			failures: []string{"sub1: publications are missing", "sub2 exited with 1"}}},
 		{loss: "30", scenario: "independence", result: scenarioResult{passed: true, skipped: true}},
 	}
 	var printed strings.Builder
@@ -138,5 +138,13 @@ func TestWriteSummaryWithoutFailuresSaysSo(t *testing.T) {
 	}
 	if !strings.Contains(printed.String(), "FAILURES: none") {
 		t.Errorf("want FAILURES: none, got:\n%s", printed.String())
+	}
+}
+
+func TestSignalHintNamesOnlyExitCodesFromSignals(t *testing.T) {
+	for code, want := range map[int]string{0: "", 1: "", 128: "", 137: " (signal 9, killed)", 143: " (signal 15, terminated)"} {
+		if got := signalHint(code); got != want {
+			t.Errorf("signalHint(%d) = %q, want %q", code, got, want)
+		}
 	}
 }

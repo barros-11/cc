@@ -183,3 +183,21 @@ open bound, and `-edge <ms>` for how close to a bound a publication may go
 either way. For a subscriber that was evicted, also pass `-cutoff <ms>`: the
 time of the SIGSTOP in milliseconds plus `evict_after` plus one second.
 `go -C test run ./scenario check -h` lists every option.
+
+## Wireshark
+
+`test/wireshark/cc.lua` decodes SubControl (TCP, broker ports 7310, 7320,
+7330) and EventCast (UDP, broker ports 7311, 7321, 7331): HELLO with role, id
+and UDP port, SUBSCRIBE with filter and qos, DATA with seq, msg_id, topic and
+qos, ACK with every seq it acknowledges, BUNDLE with each record. Copy it to
+`~/.local/lib/wireshark/plugins/`, or load it for one run:
+
+```sh
+wireshark -X lua_script:test/wireshark/cc.lua capture.pcapng
+tshark -r capture.pcapng -X lua_script:test/wireshark/cc.lua -Y 'subcontrol or eventcast'
+```
+
+Filters such as `subcontrol.filter == "north/*"`, `eventcast.msg_id == 42` or
+`eventcast.type == 2` (ACKs) then work. Capture a local run on `lo` with
+`tshark -i lo -w capture.pcapng -f 'portrange 7310-7331'` while the scenario
+runs; in CORE, capture on L1 from r1.

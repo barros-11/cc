@@ -32,11 +32,8 @@ package main
 
 // Work items
 //
-// TODO(test): script that builds the CORE topology: 4 routers in a ring, 5 LANs, addresses and links from the assignment tables
-// TODO(test): config files for the phase 1-3 nodes (broker1, pub1-3, sub1-6) with absolute log paths
-// TODO(test): contract check: delete bin/, start the three roles at once from another directory, one build, all three run and exit on their own
-// TODO(test): log checker script: every (topic, msg_id) in the publisher logs is in each matching subscriber log; no duplicates in G2 logs
-// TODO(test): loss on L1 (CORE link loss) and a burst run (high count and rate) with Wireshark captures
+// TODO(test): merge the CORE topology from the core-topology branch and point its runner at the scenarios and checker in test/
+// TODO(test): Wireshark captures in CORE of the loss and burst scenarios, with loss on L1
 // TODO(report): sequence diagrams with field values: HELLO/HELLO_OK/SUBSCRIBE, DATA/ACK, a loss and its retransmission
 // TODO(report): test section from the captures: TCP session before the first datagram, retransmissions, no datagrams to non-subscribers or after UNSUBSCRIBE, datagrams per delivery with overlapping filters
 //

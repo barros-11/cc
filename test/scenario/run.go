@@ -221,7 +221,7 @@ func runScenario(repo, outRoot, name, address string, output io.Writer) (scenari
 		}
 		fmt.Fprintf(output, "    %-8s exit %-3d %6.1f s%s\n", role, ended[role].code, elapsed.Seconds(), planned)
 		if ended[role].code != 0 {
-			fail("%s exited with %d (137 means it was killed)", role, ended[role].code)
+			fail("%s exited with %d%s", role, ended[role].code, signalHint(ended[role].code))
 		}
 		// The time includes the build, so it can only show that a role ended too early.
 		if duration := configs[role].durationMs; duration != 0 && elapsed.Milliseconds() < duration {
@@ -410,4 +410,12 @@ func freezeWhenLogged(triggerLog string, lines int, process *os.Process, hold ti
 		time.Sleep(50 * time.Millisecond)
 	}
 	return time.Time{}
+}
+
+// signalHint names the signal behind an exit code above 128, such as 137 for the watchdog's SIGKILL.
+func signalHint(code int) string {
+	if code <= 128 {
+		return ""
+	}
+	return fmt.Sprintf(" (signal %d, %s)", code-128, syscall.Signal(code-128))
 }
